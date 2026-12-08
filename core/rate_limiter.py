@@ -11,91 +11,133 @@ import time
 import uuid
 import redis.asyncio as redis
 from collections import deque
-from typing import cast, Any
+from typing import cast, TypeVar, Protocol, Generic, Awaitable
 import logging
+import random
+
+T_co = TypeVar("T_co", covariant=True)
+T = TypeVar("T")
+
+class RateLimiterProtocol(Protocol[T_co]):
+    """Protocollo strutturale per rate limiter asincroni compatibili con `ResilientRateLimiter`.
+
+    Qualsiasi classe che esponga un metodo asincrono `acquire` con tipo di ritorno `T_co`
+    soddisfa questo protocollo senza necessità di ereditarietà esplicita.
+    """
+    async def acquire(self, *args, **kwargs) -> T_co:
+        """Acquisisce uno o più permessi dal rate limiter, attendendo se necessario.
+
+        Args:
+            *args (Any): Argomenti posizionali specifici dell'implementazione.
+            **kwargs (Any): Argomenti nominali specifici dell'implementazione.
+
+        Returns:
+            T_co: Stato residuo restituito dopo l'acquisizione (es. token o slot rimanenti).
+        """
+        ...
+    async def ping(self) -> bool | None:
+        """Verifica la raggiungibilità dell'eventuale backend sottostante.
+
+        Returns:
+            bool | None: `True` se il backend distribuito risponde correttamente,
+                `None` per le implementazioni locali prive di connettività esterna.
+        """
+        ...
+    async def peek(self, *args, **kwargs) -> T_co:
+        """Restituisce la capacità residua stimata senza consumare quote né alterare TTL.
+
+        Args:
+            *args (Any): Argomenti posizionali specifici dell'implementazione.
+            **kwargs (Any): Argomenti nominali specifici dell'implementazione.
+
+        Returns:
+            T_co: Stato corrente residuo (es. token o slot ancora disponibili).
+        """
+        ...
+
 
 # Logger standard per modulo
 logger = logging.getLogger(__name__)
 
+def _with_jitter(base_sec: float, *, max_perc: float = 10.0, cap_sec: float = 0.050) -> float:
+    """Ritorna `base_sec` con jitter proporzionale (0..max_perc%), limitato a `cap_sec`.
+
+    Args:
+        base_sec (float): Attesa base in secondi.
+        max_perc (float, optional): Jitter massimo come percentuale di `base_sec`. Default a 10.0.
+        cap_sec (float, optional): Jitter massimo in secondi, qualunque sia `base_sec`. Default a 0.050.
+
+    Returns:
+        float: `base_sec` con jitter uniforme in `[0, min(base_sec * max_perc / 100, cap_sec)]`.
+    """
+    effective_max = min(base_sec * (max_perc / 100.0), cap_sec)
+    return base_sec + effective_max * random.random()
+
+def _as_str(v: str | bytes) -> str:
+    """Converte in str, accettando input str (no-op) o bytes (decode utf-8)."""
+    return v.decode('utf-8') if isinstance(v, bytes) else v
+
+def _as_int(v: str | bytes | int) -> int:
+    """Converte in int, accettando int (no-op), str o bytes."""
+    if isinstance(v, bytes):
+        v = v.decode('utf-8')
+    return int(v)
+
+def _as_float(v: str | bytes | int | float) -> float:
+    """Converte in float, accettando int/float (no-op), str o bytes."""
+    if isinstance(v, bytes):
+        v = v.decode('utf-8')
+    return float(v)
+
 class RedisTokenBucket:
     """Implementazione di un Token Bucket distribuito basato su Redis e Lua script.
 
-    Garantisce il rispetto dei Rate Limit in architetture multi-container (Docker)
-    utilizzando un'unica sorgente di dati atomica. Implementa il calcolo dinamico del
-    tempo di attesa e gestisce il refill dei token basandosi sul tempo di sistema.
-
-    Attributes:
-        redis (redis.Redis): Client asincrono di Redis.
-        key (str): Chiave Redis con prefisso di namespace per la memorizzazione del bucket.
-        rate (float): Numero di token rigenerati al secondo.
-        capacity (int): Capacità massima del secchio (burst consentito).
+    Wrapper single-bucket sopra `TokenBucketManager`: garantisce il rispetto dei Rate
+    Limit in architetture multi-container (Docker) utilizzando Redis come unica sorgente
+    di dati atomica e `redis.call('TIME')` come clock condiviso immune al clock skew.
     """
     
-    def __init__(self, redis_client: redis.Redis, key: str, rate: float, capacity: int):
-        """Inizializza una nuova istanza di RedisTokenBucket.
+    def __init__(self, redis_client: redis.Redis, key: str, rate: float, capacity: int,
+                 *, jitter_cap_sec: float = 0.02, exchange: str = "__single__",):
+        """Inizializza una nuova istanza di `RedisTokenBucket`.
 
         Args:
             redis_client (redis.Redis): Istanza attiva del client Redis asincrono.
             key (str): Identificativo univoco dell'endpoint o risorsa da limitare.
             rate (float): Frequenza di ricarica in token/secondo (es. 10.0 per 10 req/s).
             capacity (int): Numero massimo di token accumulabili per gestire burst di traffico.
+            jitter_cap_sec (float, optional): Jitter massimo in secondi aggiunto alle attese
+                su rate limit hit (>= 0). Default a 0.02.
+            exchange (str, optional): Nome identificativo dell'exchange usato come hash tag
+                Redis Cluster nel prefisso delle chiavi. Default a `"__single__"`.
+
+        Raises:
+            ValueError: Se `key` è vuota, `rate <= 0`, `capacity < 1`, `jitter_cap_sec < 0`
+                oppure `exchange` contiene `'{'` o `'}'`.
         """
-        self.redis = redis_client
-        # Prefisso di sicurezza per evitare collisioni con altre chiavi
-        self.key = f"rate_limit:token_bucket:{key}"
-        self.rate = rate          # Token generati al secondo (es. 10)
-        self.capacity = capacity  # Burst massimo consentito (es. 20)
 
-        # register_script() compila lo script Lua sul server Redis in SHA1
-        # Questo evita di inviare l'intero testo dello script ad ogni chiamata,
-        # azzerando l'overhead di rete e massimizzando le performance.
-        self._lua_script = self.redis.register_script("""
-            local key = KEYS[1]
-            local capacity = tonumber(ARGV[1])
-            local rate_per_ms = tonumber(ARGV[2]) / 1000
-            local now = tonumber(ARGV[3])
-            local requested = tonumber(ARGV[4])
 
-            -- Recuperiamo i token attuali e l'ultimo timestamp di aggiornamento
-            local info = redis.call('HMGET', key, 'tokens', 'last_refill')
-            local tokens = tonumber(info[1])
-            local last_refill = tonumber(info[2])
+        if not key:
+            raise ValueError("Identificativo univoco endpoint assente...")
+        if '{' in exchange or '}' in exchange:
+            raise ValueError(f"exchange non può contenere '{{' o '}}' (hash tag Redis): {exchange!r}")
+        self._inner = TokenBucketManager(redis_client, exchange=exchange, jitter_cap_sec=jitter_cap_sec)
+        self._inner.add_bucket(key, rate=rate, capacity=capacity)
+        self._key = key
 
-            -- Inizializzazione al primo avvio
-            if not tokens then
-                tokens = capacity
-                last_refill = now
-            end
+    async def ping(self) -> bool:
+        """Verifica la connettività verso l'istanza Redis sottostante.
 
-            -- Calcolo del tempo trascorso e dei token da ricaricare
-            local delta_ms = math.max(0, now - last_refill)
-            local new_tokens = math.floor(delta_ms * rate_per_ms)
+        Returns:
+            bool: `True` se Redis risponde al comando `PING`.
+        """
+        return await self._inner.ping()
 
-            if new_tokens > 0 then
-                -- Non possiamo superare la capacità massima del secchio
-                tokens = math.min(capacity, tokens + new_tokens)
-                last_refill = now
-            end
+    async def peek(self) -> float:
+        """Ritorna i token disponibili senza consumarli né estendere il TTL."""
+        return (await self._inner.peek(self._key))[self._key]
 
-            if tokens >= requested then
-                -- Token disponibile: aggiorniamo i dati
-                tokens = tokens - requested
-                redis.call('HSET', key, 'tokens', tokens, 'last_refill', last_refill)
-                
-                -- Impostiamo un TTL per auto-cancellare la chiave se il bot viene spento
-                local ttl_ms = math.ceil((capacity / rate_per_ms)) + 5000
-                redis.call('PEXPIRE', key, ttl_ms)
-                
-                return 0 -- Successo, zero millisecondi di attesa
-            else
-                -- Token NON disponibile: calcoliamo i millisecondi esatti da aspettare
-                local ms_to_wait = math.ceil((requested - tokens) / rate_per_ms) - delta_ms
-                if ms_to_wait < 1 then ms_to_wait = 10 end -- Sicurezza per arrotondamenti
-                return ms_to_wait
-            end
-        """)
-
-    async def acquire(self, requested: int = 1):
+    async def acquire(self, requested: int = 1) -> float:
         """Richiede l'emissione di uno o più token, sospendendo l'esecuzione se vuoto.
 
         Il metodo esegue atomicamente lo script Lua. Se i token richiesti non sono
@@ -104,103 +146,61 @@ class RedisTokenBucket:
 
         Args:
             requested (int, optional): Numero di token da consumare. Default a 1.
+        
+        Returns:
+            float: Numero di token residui nel bucket dopo il consumo (può essere
+                frazionario, poiché il refill è continuo).
+
+        Raises:
+            ValueError: Se `requested` è negativo o supera la capacità del bucket.
         """
-        if requested < 0:
-            raise ValueError(f"requested non può essere negativo, ricevuto {requested}.")
-        elif requested > self.capacity:
-            raise ValueError(f"requested ({requested}) supera la capacità ({self.capacity}): "
-                        "il bucket non potrà mai soddisfarla.")
-
-        while True:
-            # Calcoliamo il timestamp in Python (iniettarlo dall'esterno è una 
-            # best practice per mantenere deterministici gli script Lua in Redis)
-            now_ms = int(time.time() * 1000)
-            
-            # Eseguiamo lo script
-            wait_ms = await self._lua_script(
-                keys=[self.key],
-                args=[self.capacity, self.rate, now_ms, requested]
-            )
-
-            # Log a livello DEBUG: utile per il debug e i test, ignorato in produzione
-            # se il livello del logger è INFO o superiore (overhead trascurabile)
-            logger.debug("TokenBucket %s: requested=%s wait_ms=%s", self.key, requested, wait_ms)
-
-
-            # Se Redis ci dice 0 (o un nuomero negativo, impossibile), abbiamo il semaforo verde
-            if cast(int, wait_ms) < 1:
-                return
-            
-            # Altrimenti dormiamo in modo asincrono esattamente per il tempo calcolato
-            await asyncio.sleep(cast(int, wait_ms) / 1000.0)
-
+        return (await self._inner.acquire(self._key, requested=requested))[self._key]
 
 class RedisSlidingWindow:
     """Rate Limiter distribuito a Finestra Scorrevole (Sliding Window) su ZSET Redis.
 
-    Traccia le singole chiamate API all'interno di una finestra temporale mobile in millisecondi.
-    Usa `redis.call('TIME')` come Single Source of Truth temporale per evitare problemi
-    di Clock Drift (disallineamento dell'orologio di sistema) tra più container.
-
-    Attributes:
-        redis (redis.Redis): Client asincrono di Redis.
-        key (str): Chiave ZSET usata su Redis per memorizzare i timestamp.
-        limit (int): Numero massimo di richieste consentite nella finestra temporale.
-        window_ms (int): Ampiezza della finestra temporale espressa in millisecondi.
+    Wrapper single-limiter sopra `SlidingWindowManager`: traccia le singole chiamate API
+    all'interno di una finestra temporale mobile in millisecondi usando `redis.call('TIME')`
+    per evitare problemi di clock drift tra container.
     """
     
-    def __init__(self, redis_client: redis.Redis, key: str, limit: int, window_ms: int):
+    def __init__(self, redis_client: redis.Redis, key: str, limit: int, window_ms: int,
+                 *, jitter_cap_sec: float = 0.02,  exchange: str = "__single__",):
         """Inizializza una finestra scorrevole su Redis.
 
         Args:
             redis_client (redis.Redis): Istanza del client Redis asincrono.
             key (str): Identificativo della risorsa da limitare.
-            limit (int): Numero massimo di chiamate permesse.
+            limit (int): Numero massimo di chiamate permesse nella finestra.
             window_ms (int): Durata della finestra di controllo in millisecondi (es. 60000 per 1 min).
+            jitter_cap_sec (float, optional): Jitter massimo in secondi aggiunto alle attese
+                su rate limit hit (>= 0). Default a 0.02.
+            exchange (str, optional): Nome identificativo dell'exchange usato come hash tag
+                Redis Cluster nel prefisso delle chiavi. Default a `"__single__"`.
+
+        Raises:
+            ValueError: Se `key` è vuota, `limit < 1`, `window_ms < 1`, `jitter_cap_sec < 0`
+                oppure `exchange` contiene `'{'` o `'}'`.
         """
-        self.redis = redis_client
-        self.key = f"{key}:rate_limit:sliding_window"
-        self.limit = limit
-        self.window_ms = window_ms
+        if not key:
+            raise ValueError("Identificativo della risorsa da limitare assente...")
+        if '{' in exchange or '}' in exchange:
+            raise ValueError(f"exchange non può contenere '{{' o '}}' (hash tag Redis): {exchange!r}")
+        self._inner = SlidingWindowManager(redis_client, exchange=exchange, jitter_cap_sec=jitter_cap_sec)
+        self._inner.add_limiter(key, limit=limit, window_ms=window_ms)
+        self._key = key
 
-        self._lua_script = self.redis.register_script("""
-            local key = KEYS[1]
-            local window_ms = tonumber(ARGV[1])
-            local limit = tonumber(ARGV[2])
-            local requested = tonumber(ARGV[3])
-            -- ARGV[4..3+requested] contengono gli UUID
+    async def ping(self) -> bool | None:
+        """Verifica la connettività verso l'istanza Redis sottostante.
 
-            -- 1. Ottiene il tempo atomico dal server Redis (secondi, microsecondi)
-            local time_res = redis.call('TIME')
-            local now = (tonumber(time_res[1]) * 1000) + math.floor(tonumber(time_res[2]) / 1000)
-            
-            -- 2. Pulisce i record antecedenti alla finestra attuale
-            local clear_before = now - window_ms
-            redis.call('ZREMRANGEBYSCORE', key, 0, clear_before)
+        Returns:
+            bool: `True` se Redis risponde al comando `PING`.
+        """
+        return await self._inner.ping()
 
-            -- 3. Conteggio attuale
-            local current_count = redis.call('ZCARD', key)
-
-            -- 4. Verifica capienza
-            if current_count + requested <= limit then
-                for i = 1, requested do
-                    redis.call('ZADD', key, now, ARGV[3 + i])
-                end
-                redis.call('PEXPIRE', key, window_ms)
-                return {1, current_count + requested}
-            else
-                -- Calcola quanti slot devono liberarsi
-                local excess = current_count + requested - limit
-                local target_index = excess - 1  -- 0-indexed
-                local entry = redis.call('ZRANGE', key, target_index, target_index, 'WITHSCORES')
-                local wait_ms = window_ms
-                if entry and entry[2] then
-                    wait_ms = (tonumber(entry[2]) + window_ms) - now
-                end
-                if wait_ms < 1 then wait_ms = 1 end
-                return {0, wait_ms}
-            end
-        """)
+    async def peek(self) -> int:
+        """Ritorna gli slot disponibili senza consumarli né estendere il TTL."""
+        return (await self._inner.peek(self._key))[self._key]
 
     async def acquire(self, requested: int = 1) -> int:
         """Acquisisce i permessi per eseguire una o più chiamate API.
@@ -216,44 +216,17 @@ class RedisSlidingWindow:
             int: Numero di chiamate residue ancora disponibili nella finestra corrente.
 
         Raises:
-            ValueError: Se `requested` supera la capacità totale `limit` prevista dal limiter.
+            ValueError: Se `requested` è negativo o supera la capacità totale `limit`
+                prevista dal limiter.
         """
-        if requested > self.limit:
-            raise ValueError(
-                f"requested ({requested}) supera il limite totale ({self.limit})."
-            )
+        return (await self._inner.acquire(self._key, requested=requested))[self._key]
 
-        while True:
-            # Python genera solo identificatori casuali univoci
-            uuids = [uuid.uuid4().hex for _ in range(requested)]
-            args = [self.window_ms, self.limit, requested] + uuids
-
-            result = cast(tuple[int, int], await self._lua_script(keys=[self.key], args=args))
-
-            if result[0] == 1:
-                current_count = result[1]
-                remaining = self.limit - current_count
-                logger.debug(
-                    "SlidingWindow %s: granted=%d remaining=%d",
-                    self.key, requested, remaining
-                )
-                return remaining
-            else:
-                wait_ms = result[1]
-                logger.debug(
-                    "SlidingWindow %s: hard limit, wait %d ms",
-                    self.key, wait_ms
-                )
-                await asyncio.sleep(wait_ms / 1000.0)
-
-
-class RateLimitManager:
+class SlidingWindowManager:
     """Manager Atomico Multi-Bucket per la gestione congiunta di Rate Limit multipli.
 
     Permette di acquisire contemporaneamente permessi su più limiti (es. Limite Globale IP
-    + Limite specifico dell'Endpoint) secondo uno schema atomico **All-or-Nothing**. Se anche
-    un solo bucket risulta esaurito, l'operazione esegue un rollback implicito garantendo
-    zero consumo parziale dei token sugli altri bucket.
+    + Limite specifico dell'Endpoint) secondo uno schema atomico **All-or-Nothing**
+    senza side effect: se un bucket nega, nessuna scrittura avviene (dry-run prima del commit).
 
     Attributes:
         redis (redis.Redis): Client asincrono Redis.
@@ -263,22 +236,33 @@ class RateLimitManager:
         buckets (dict[str, tuple[int, int]]): Mappa dei limitatori registrati `nome -> (limit, window_ms)`.
     """
 
-    def __init__(self, redis_client: redis.Redis, exchange: str):
-        """Inizializza il RateLimitManager.
+    def __init__(self, redis_client: redis.Redis, exchange: str, *, jitter_cap_sec: float = 0.02):
+        """Inizializza il SlidingWindowManager Atomico.
 
         Args:
-            redis_client (redis.Redis): Istanza attiva del client Redis.
-            exchange (str): Nome identificativo dell'exchange di riferimento.
+            redis_client (redis.Redis): Client asincrono Redis.
+            exchange (str): Nome identificativo dell'exchange usato come hash tag
+                nel prefisso delle chiavi Redis.
+            jitter_cap_sec (float, optional): Jitter massimo in secondi aggiunto alle attese
+                su rate limit hit (>= 0). Default a 0.02.
+
+        Raises:
+            ValueError: Se `exchange` contiene `'{'` o `'}'` oppure `jitter_cap_sec < 0`.
         """
         self.redis = redis_client
         self.exchange = exchange
         # Le chiavi avranno il formato "{exchange}:limiter_name"
         # Le parentesi graffe {} dicono a Redis Cluster di mappare tutte queste chiavi
         # sullo stesso nodo fisico, requisito fondamentale per le transazioni Lua multi-key.
+        if '{' in exchange or '}' in exchange:
+            raise ValueError(f"exchange non può contenere '{{' o '}}': {exchange!r}")
         self.prefix = f"{{{self.exchange}}}:rate_limit:"
-        
+
         # Mappa dei bucket registrati: name -> (limit, window_ms)
         self.buckets: dict[str, tuple[int, int]] = {}
+        if jitter_cap_sec < 0:
+            raise ValueError(f"jitter_cap_sec non può essere negativo, ricevuto {jitter_cap_sec}.")
+        self._jitter_cap_sec = jitter_cap_sec
 
         # Script Lua Unificato: Valuta N chiavi atomicamente
         self._lua_script = self.redis.register_script("""
@@ -358,15 +342,85 @@ class RateLimitManager:
             return {1, remaining_map}
         """)
 
+        self._peek_script = self.redis.register_script("""
+            local n = #KEYS
+            local redis_time = redis.call('TIME')
+            local now = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
+
+            -- ARGV: 1..n window_ms, n+1..2n limit
+            local result = {}
+            for i = 1, n do
+                local key = KEYS[i]
+                local window = tonumber(ARGV[i])
+                local limit = tonumber(ARGV[n + i])
+
+                -- ZCOUNT: conta solo gli score > (now - window), senza rimuovere nulla
+                local clear_before = now - window
+                local count = redis.call('ZCOUNT', key, '(' .. tostring(clear_before), '+inf')
+                local remaining = limit - count
+
+                table.insert(result, key)
+                table.insert(result, remaining)
+            end
+            return result
+        """)
+
     def add_limiter(self, name: str, limit: int, window_ms: int) -> None:
         """Registra una regola di rate limit all'interno del Manager.
 
         Args:
             name (str): Nome identificativo della regola (es. 'order_place' o 'ip_global').
-            limit (int): Numero di chiamate permesse nella finestra temporale.
-            window_ms (int): Ampiezza della finestra di controllo in millisecondi.
+            limit (int): Numero di chiamate permesse nella finestra temporale (>= 1).
+            window_ms (int): Ampiezza della finestra di controllo in millisecondi (>= 1).
+
+        Raises:
+            ValueError: Se `limit < 1` o `window_ms < 1`.
         """
+        if limit < 1:
+            raise ValueError(f"limit deve essere almeno 1, ricevuto {limit}.")
+        if window_ms < 1:
+            raise ValueError(f"window_ms deve essere almeno 1, ricevuto {window_ms}.")
+
         self.buckets[name] = (limit, window_ms)
+
+    async def ping(self) -> bool | None:
+        """Verifica connettività a Redis (no side-effect sui bucket)."""
+        return await cast(Awaitable[bool], self.redis.ping())
+
+    async def peek(self, *limiter_names: str) -> dict[str, int]:
+        """Legge gli slot disponibili senza consumarli né estendere il TTL.
+
+        Args:
+            *limiter_names: Nomi dei limiter da ispezionare.
+
+        Returns:
+            dict[str, int]: Mappa `{nome: slot_disponibili}`.
+
+        Raises:
+            KeyError: Se un limiter non è registrato.
+        """
+        unique_names = list(dict.fromkeys(limiter_names))
+        if not unique_names:
+            return {}
+
+        keys: list[str] = list()
+        windows: list[int] = list()
+        limits: list[int] = list()
+        for name in unique_names:
+            if name not in self.buckets:
+                raise KeyError(f"Bucket '{name}' non registrato.")
+            limit, window = self.buckets[name]
+            keys.append(f"{self.prefix}{name}")
+            windows.append(window)
+            limits.append(limit)
+
+        raw = cast(list, await self._peek_script(keys=keys, args=windows + limits))
+
+        result: dict[str, int] = {}
+        for i in range(0, len(raw), 2):
+            clean_name = _as_str(raw[i]).removeprefix(self.prefix)
+            result[clean_name] = _as_int(raw[i + 1])
+        return result
 
     async def acquire(self, *limiter_names: str, requested: int = 1) -> dict[str, int]:
         """Tenta l'acquisizione atomica di token da molteplici limitatori contemporaneamente.
@@ -380,17 +434,30 @@ class RateLimitManager:
             requested (int, optional): Quantità di token da consumare su ciascun bucket. Default a 1.
 
         Returns:
-            dict[str, int]: Dizionario contenente i token rimanenti per ciascun limiter specificato
-                nella forma `{"nome_limiter": chiamate_rimanenti}`.
+            dict[str, int]: Dizionario contenente le chiamate rimanenti per ciascun limiter
+                specificato nella forma `{"nome_limiter": chiamate_rimanenti}`.
 
         Raises:
             KeyError: Se uno dei nomi specificati in `limiter_names` non è stato registrato.
+            ValueError: Se `requested` è negativo o supera il `limit` di uno dei bucket richiesti.
         """
+
+
+        if requested < 0:
+            raise ValueError(f"requested non può essere negativo, ricevuto {requested}.")
+        elif requested == 0:
+            # Shortcut: zero richieste non consuma nulla, restituisce lo stato attuale
+            return await self.peek(*limiter_names)
+
         # Prepariamo le liste per lo script Lua
+        unique_names = list(dict.fromkeys(limiter_names))  # Rimuove duplicati mantenendo l'ordine
+        if not unique_names:
+            return dict()
+
         keys: list[str] = list()
         windows: list[int] = list()
         limits: list[int] = list()
-        for name in limiter_names:
+        for name in unique_names:
             if name not in self.buckets:
                 raise KeyError(f"Bucket '{name}' non registrato.")
 
@@ -402,30 +469,29 @@ class RateLimitManager:
             windows.append(window)
             limits.append(limit)
 
+        # Generiamo gli UUID in Python per evitare randomness nello script Lua
+        uuids: list[str] = [uuid.uuid4().hex for _ in range(requested)]
+        args: list = [requested] + windows + limits + uuids
         while True:
-            # Generiamo gli UUID in Python per evitare randomness nello script Lua
-            uuids: list[str] = [uuid.uuid4().hex for _ in range(requested)]
-            
-            args: list = [requested] + windows + limits + uuids
-            
-            result = cast(tuple[int, Any], await self._lua_script(keys=keys, args=args))
+            result = cast(tuple, await self._lua_script(keys=keys, args=args))
             
             if result[0] == 1:
                 # Successo! Ricostruiamo il dizionario dai risultati (chiave, valore, chiave, valore...)
-                raw_map = cast(list, result[1])
-                remaining_map = {}
+                raw_map = cast(list[str | bytes], result[1])
+                remaining_map: dict[str, int] = {}
                 for i in range(0, len(raw_map), 2):
                     # Puliamo il prefisso per restituire solo il nome originale al chiamante
-                    clean_name = cast(str, raw_map[i].replace(self.prefix, ""))
-                    remaining_map[clean_name] = cast(int, raw_map[i+1])
+                    clean_name = _as_str(raw_map[i]).removeprefix(self.prefix)
+                    remaining_map[clean_name] = _as_int(raw_map[i+1])
+
                 
                 logger.debug("Acquisizione atomica success: %s", remaining_map)
                 return remaining_map
             else:
                 # Fallimento su uno o più bucket. Nessun token consumato.
-                wait_ms = cast(int, result[1])
-                logger.debug("Rate limit hit su bucket multipli. Attesa: %d ms", wait_ms)
-                await asyncio.sleep(wait_ms / 1000.0)
+                wait_s = _with_jitter(_as_int(cast(int | bytes, result[1])) / 1000.0, max_perc=10, cap_sec=self._jitter_cap_sec)
+                logger.debug("Rate limit hit su bucket multipli. Attesa: %.3f s", wait_s)
+                await asyncio.sleep(wait_s)
 
 
 class TokenBucketManager:
@@ -445,21 +511,32 @@ class TokenBucketManager:
             `nome -> (rate, capacity)`.
     """
     
-    def __init__(self, redis_client: redis.Redis, exchange: str):
+    def __init__(self, redis_client: redis.Redis, exchange: str, *, jitter_cap_sec: float = 0.02):
         """Inizializza il TokenBucketManager Atomico.
 
         Args:
             redis_client (redis.Redis): Client asincrono Redis.
-            exchange (str): Nome identificativo dell'exchange.
+            exchange (str): Nome identificativo dell'exchange usato come hash tag
+                nel prefisso delle chiavi Redis.
+            jitter_cap_sec (float, optional): Jitter massimo in secondi aggiunto alle attese
+                su rate limit hit (>= 0). Default a 0.02.
+
+        Raises:
+            ValueError: Se `exchange` contiene `'{'` o `'}'` oppure `jitter_cap_sec < 0`.
         """
         self.redis = redis_client
         self.exchange = exchange
 
+        if '{' in exchange or '}' in exchange:
+            raise ValueError(f"exchange non può contenere '{{' o '}}': {exchange!r}")
         # Hash Tag {exchange} obbligatorio per l'atomicità multi-key su Redis Cluster.
         self.prefix = f"{{{self.exchange}}}:token_bucket:"
 
         # Mappa locale della configurazione: name -> (rate, capacity)
         self.buckets: dict[str, tuple[float, int]] = {}
+        if jitter_cap_sec < 0:
+            raise ValueError(f"jitter_cap_sec non può essere negativo, ricevuto {jitter_cap_sec}.")
+        self._jitter_cap_sec = jitter_cap_sec
 
         # Script Lua Unificato: Valuta N Token Bucket atomicamente
         self._lua_script = self.redis.register_script("""
@@ -484,7 +561,7 @@ class TokenBucketManager:
                 local rate = tonumber(ARGV[1 + i])
                 local capacity = tonumber(ARGV[1 + n + i])
                 
-                -- HGETALL per leggere token residui e ultimo riempimento
+                -- HMGET per leggere token residui e ultimo riempimento
                 local bucket_data = redis.call('HMGET', key, 'tokens', 'last_refill')
                 local tokens = tonumber(bucket_data[1])
                 local last_refill = tonumber(bucket_data[2])
@@ -511,7 +588,7 @@ class TokenBucketManager:
             -- Se anche un solo bucket fallisce, abortiamo e restituiamo l'attesa.
             -- Usiamo tostring() per evitare perdite di precisione in virgola mobile verso Python.
             if not can_proceed then
-                return {0, tostring(max_wait_sec)}
+                return {0, string.format("%.6f", max_wait_sec)}
             end
 
             -- FASE 2: Commit (Sottraiamo token da tutti i bucket)
@@ -524,7 +601,7 @@ class TokenBucketManager:
                 local new_tokens = current_available[i] - requested
                 
                 -- Aggiornamento stato
-                redis.call('HMSET', key, 'tokens', tostring(new_tokens), 'last_refill', tostring(now))
+                redis.call('HSET', key, 'tokens', tostring(new_tokens), 'last_refill', string.format("%.6f", now))
                 
                 -- TTL di pulizia: il tempo (in secondi) per rigenerare tutti i token + 2s di margine
                 local ttl_sec = math.ceil(capacity / rate) + 2
@@ -537,17 +614,99 @@ class TokenBucketManager:
             return {1, remaining_map}
         """)
 
+        self._peek_script = self.redis.register_script("""
+            local n = #KEYS
+            local redis_time = redis.call('TIME')
+            local now = tonumber(redis_time[1]) + (tonumber(redis_time[2]) / 1000000.0)
+
+            -- ARGV: 1..n rate, n+1..2n capacity
+            local result = {}
+            for i = 1, n do
+                local key = KEYS[i]
+                local rate = tonumber(ARGV[i])
+                local capacity = tonumber(ARGV[n + i])
+
+                local bucket_data = redis.call('HMGET', key, 'tokens', 'last_refill')
+                local tokens = tonumber(bucket_data[1])
+                local last_refill = tonumber(bucket_data[2])
+
+                local available
+                if not tokens or not last_refill then
+                    available = capacity
+                else
+                    local elapsed = math.max(0, now - last_refill)
+                    available = math.min(capacity, tokens + (elapsed * rate))
+                end
+
+                table.insert(result, key)
+                table.insert(result, tostring(available))
+            end
+            return result
+        """)
+
     def add_bucket(self, name: str, rate: float, capacity: int) -> None:
         """Registra una regola Token Bucket all'interno del Manager.
 
         Args:
             name (str): Nome identificativo della regola.
-            rate (float): Tasso di ricarica dei token al secondo.
-            capacity (int): Capacità massima del secchio (burst consentito).
+            rate (float): Tasso di ricarica dei token al secondo (> 0).
+            capacity (int): Capacità massima del secchio (burst consentito, >= 1).
+
+        Raises:
+            ValueError: Se `rate <= 0` o `capacity < 1`.
         """
+        if rate <= 0:
+            raise ValueError(f"rate deve essere > 0, ricevuto {rate}.")
+        if capacity < 1:
+            raise ValueError(f"capacity deve essere almeno 1, ricevuto {capacity}.")
+
         self.buckets[name] = (rate, capacity)
 
-    async def acquire(self, *bucket_names: str, requested: int = 1) -> dict[str, float]:
+    async def ping(self) -> bool:
+        """Verifica la connettività verso l'istanza Redis sottostante.
+
+        Returns:
+            bool: `True` se Redis risponde al comando `PING`.
+        """
+        return await cast(Awaitable[bool], self.redis.ping())
+
+    async def peek(self, *bucket_names: str) -> dict[str, float]:
+        """Legge i token attualmente disponibili senza consumarli né estendere il TTL.
+
+        Args:
+            *bucket_names: Nomi dei bucket da ispezionare.
+
+        Returns:
+            dict[str, float]: Mappa `{nome: token_disponibili}` (valori possono essere
+                frazionari, poiché il refill è continuo).
+
+        Raises:
+            KeyError: Se un bucket non è registrato.
+        """
+        unique_names = list(dict.fromkeys(bucket_names))
+        if not unique_names:
+            return {}
+
+        keys: list[str] = list()
+        rates: list[float] = list()
+        capacities: list[int] = list()
+        for name in unique_names:
+            if name not in self.buckets:
+                raise KeyError(f"Bucket '{name}' non registrato.")
+            rate, capacity = self.buckets[name]
+            keys.append(f"{self.prefix}{name}")
+            rates.append(rate)
+            capacities.append(capacity)
+
+        raw = cast(list, await self._peek_script(keys=keys, args=rates + capacities))
+
+        result: dict[str, float] = {}
+        for i in range(0, len(raw), 2):
+            clean_name = _as_str(raw[i]).removeprefix(self.prefix)
+            result[clean_name] = _as_float(raw[i + 1])
+        return result
+
+    async def acquire(self, *bucket_names: str, requested: int = 1,) -> dict[str, float]:
         """Tenta l'acquisizione atomica di token da molteplici secchi contemporaneamente.
 
         Se uno qualsiasi dei bucket richiesti non possiede token sufficienti,
@@ -564,31 +723,54 @@ class TokenBucketManager:
 
         Raises:
             KeyError: Se viene richiesto un bucket non preventivamente registrato.
+            ValueError: Se `requested` è negativo o supera la `capacity` di uno dei bucket richiesti.
         """
-        keys = [f"{self.prefix}{name}" for name in bucket_names]
-        rates = [self.buckets[name][0] for name in bucket_names]
-        capacities = [self.buckets[name][1] for name in bucket_names]
+        if requested < 0:
+            raise ValueError(f"requested non può essere negativo, ricevuto {requested}.")
+        elif requested == 0:
+            # Shortcut: zero richieste non consuma nulla, restituisce lo stato attuale
+            return await self.peek(*bucket_names)
 
+        unique_names = list(dict.fromkeys(bucket_names))   # oppure list(set(bucket_names))
+        if not unique_names:
+            return dict()
+
+        keys: list[str] = list()
+        rates: list[float] = list()
+        capacities: list[int] = list()
+
+        for name in unique_names:
+            if name not in self.buckets:
+                raise KeyError(f"Bucket '{name}' non registrato.")
+            
+            rate, capacity = self.buckets[name]
+            if requested > capacity:
+                raise ValueError(
+                    f"requested ({requested}) supera la capacità del bucket '{name}' ({self.buckets[name][1]}).")
+            keys.append(f"{self.prefix}{name}")
+            rates.append(rate)
+            capacities.append(capacity)
+
+        args = [requested] + rates + capacities
         while True:
-            args = [requested] + rates + capacities
-            
-            result = cast(tuple[int, Any], await self._lua_script(keys=keys, args=args))
-            
+            result = cast(tuple, await self._lua_script(keys=keys, args=args))
+
             if result[0] == 1:
                 # Acquisizione riuscita
-                raw_map = cast(list, result[1])
-                remaining_map = {}
+                raw_map = cast(list[str | bytes], result[1])
+                remaining_map: dict[str, float] = {}
                 for i in range(0, len(raw_map), 2):
-                    clean_name = cast(str, raw_map[i].decode('utf-8') if isinstance(raw_map[i], bytes) else raw_map[i]).replace(self.prefix, "")
+                    clean_name = _as_str(raw_map[i]).removeprefix(self.prefix)
                     # Convertiamo in float poiché il bucket genera frazioni di token
-                    remaining_map[clean_name] = float(raw_map[i+1])
+                    remaining_map[clean_name] = _as_float(raw_map[i+1])
                 
                 logger.debug("TokenBucketManager acquisizione atomica: %s", remaining_map)
                 return remaining_map
             else:
+                wait_sec = max(_as_float(cast(str | bytes, result[1])), 0.001)
                 # Fallimento (Rate limit). Estraggo e converto il wait_sec restituito dallo script.
-                wait_sec = float(result[1])
-                logger.debug("TokenBucket limit hit. Attesa %f sec (all-or-nothing rollback).", wait_sec)
+                wait_sec = _with_jitter(wait_sec, max_perc=10, cap_sec=self._jitter_cap_sec)
+                logger.debug("TokenBucket limit hit. Attesa %.3f sec (all-or-nothing).", wait_sec)
                 await asyncio.sleep(wait_sec)
 
 
@@ -604,17 +786,28 @@ class LocalSlidingWindow:
         name (str): Identificativo dell'istanza utile nei log di debug.
     """
 
-    def __init__(self, capacity: int = 10, window_sec: float = 1.0, name: str = "SlidingWindow"):
+    def __init__(self, capacity: int = 10, window_sec: float = 1.0, name: str = "SlidingWindow",
+                 *, jitter_cap_sec: float = 0.002):
         """Inizializza la finestra scorrevole locale in-memory.
 
         Args:
-            capacity (int, optional): Messaggi massimi inviabili nella finestra. Default a 10.
-            window_sec (float, optional): Durata della finestra in secondi. Default a 1.0.
-            name (str, optional): Nome dell'istanza per il logging. Default a "SlidingWindow".
+            capacity (int, optional): Messaggi massimi inviabili nella finestra (>= 1). Default a 10.
+            window_sec (float, optional): Durata della finestra in secondi (> 0). Default a 1.0.
+            name (str, optional): Nome dell'istanza per il logging. Default a `"SlidingWindow"`.
+            jitter_cap_sec (float, optional): Jitter massimo in secondi aggiunto alle attese
+                in caso di saturazione (>= 0). Default a 0.002.
+
+        Raises:
+            ValueError: Se `capacity < 1`, `window_sec <= 0` o `jitter_cap_sec < 0`.
         """
         self.capacity = capacity
         self.window_sec = window_sec
         self.name = name
+
+        if capacity < 1:
+            raise ValueError(f"capacity deve essere almeno 1, ricevuto {capacity}.")
+        if window_sec <= 0:
+            raise ValueError(f"window_sec deve essere > 0, ricevuto {window_sec}.")
 
         # maxlen è il trucco: se la coda è piena, un nuovo append butta fuori il primo in automatico
         self._timestamps: deque[float] = deque(maxlen=capacity)
@@ -623,13 +816,47 @@ class LocalSlidingWindow:
         self._lock: asyncio.Lock = asyncio.Lock()
         #: Lock asincrono per prevenire race condition durante la verifica e l'aggiunta di nuovi timestamp.
 
-    async def acquire(self, requested: int = 1) -> None:
+        if jitter_cap_sec < 0:
+            raise ValueError(f"jitter_cap_sec non può essere negativo, ricevuto {jitter_cap_sec}.")
+        self._jitter_cap_sec = jitter_cap_sec
+    
+    async def ping(self) -> None:
+        """No-op: il fallback locale non ha connettività da verificare."""
+        return None
+
+    async def peek(self) -> int:
+        """Ritorna gli slot disponibili senza rimuovere timestamp scaduti."""
+        async with self._lock:
+            now = time.monotonic()
+            cutoff = now - self.window_sec
+            valid = sum(1 for ts in self._timestamps if ts > cutoff)
+            return self.capacity - valid
+
+    async def acquire(self, requested: int = 1) -> int:
         """Regola il flusso d'uscita dei messaggi sospendendo l'esecuzione se saturo.
 
-        Garantisce l'accesso sequenziale e thread-safe tramite un `asyncio.Lock`.
-        Se la coda interna è piena ed il messaggio più vecchio è stato registrato
-        meno di `window_sec` secondi fa, il task attende la differenza temporale.
+        Garantisce l'accesso sequenziale tramite un `asyncio.Lock`. Se la coda interna è piena
+        ed il messaggio più vecchio è stato registrato meno di `window_sec` secondi fa, il task
+        attende la differenza temporale (con jitter) rilasciando il lock durante lo sleep.
+
+        Args:
+            requested (int, optional): Numero di slot da acquisire nella finestra. Default a 1.
+
+        Returns:
+            int: Numero di slot residui disponibili nella finestra dopo l'acquisizione.
+
+        Raises:
+            ValueError: Se `requested` è negativo o supera `capacity`.
         """
+        if requested < 0:
+            raise ValueError(f"requested non può essere negativo, ricevuto {requested}.")
+        elif requested > self.capacity:
+            raise ValueError(
+                f"requested ({requested}) supera la capacità ({self.capacity}).")
+        elif requested == 0:
+            # Shortcut: zero richieste non consuma nulla, restituisce lo stato attuale
+            return await self.peek()
+
         while True:
             async with self._lock:
                 now = time.monotonic()
@@ -638,8 +865,12 @@ class LocalSlidingWindow:
                 # Se la coda non è piena, acquisisco il token ed esco
                 if ok:
                     self._commit_under_lock(now, requested)
-                    return
+                    return self.remaining()
 
+            wait = _with_jitter(wait, max_perc=100, cap_sec=self._jitter_cap_sec)
+            logger.debug("[%s] Saturo (%d/%d, %.2fs). Attesa %.3fs.",
+                         self.name, len(self._timestamps), self.capacity,
+                         self.window_sec, wait)
             # Lock rilasciato: gli altri task possono valutare la propria attesa
             await asyncio.sleep(wait)
 
@@ -648,15 +879,13 @@ class LocalSlidingWindow:
 
         Effetto collaterale: rimuove i timestamp scaduti (pulizia idempotente).
         """
-        if requested < 0:
-            raise ValueError(f"requested non può essere negativo, ricevuto {requested}.")
-        elif requested > self.capacity:
-            raise ValueError(
-                f"requested ({requested}) supera la capacità ({self.capacity}).")
-
         cutoff = now - self.window_sec
-        while self._timestamps and self._timestamps[0] < cutoff:
+        removed = 0
+        while self._timestamps and self._timestamps[0] <= cutoff:
             self._timestamps.popleft()
+            removed += 1
+
+        if removed:
             logger.debug("[%s] Finestra scorsa. Coda: %d/%d", self.name, len(self._timestamps), self.capacity)
 
         if len(self._timestamps) + requested <= self.capacity:
@@ -668,14 +897,13 @@ class LocalSlidingWindow:
             wait = (self._timestamps[idx] + self.window_sec) - now
         else:
             wait = self.window_sec
-        logger.debug("[%s] Saturo (%d/%d, %.2fs). Attesa %.3fs.", self.name, len(self._timestamps), self.capacity, cutoff, wait)
         return False, max(wait, 0.001)
 
     def _commit_under_lock(self, now: float, requested: int) -> None:
         """Consuma `requested` slot. Assume lock acquisito e check già passato."""
         for _ in range(requested):
             self._timestamps.append(now)
-            logger.debug("[%s] Token acquisito. Coda: %d/%d", self.name, len(self._timestamps), self.capacity)
+        logger.debug("[%s] Token acquisito. Coda: %d/%d", self.name, len(self._timestamps), self.capacity)
 
     def locked(self) -> asyncio.Lock:
         """Ritorna il lock interno per coordinamento multi-bucket (ADR-0009)."""
@@ -693,6 +921,9 @@ class LocalFixedWindow:
     Implementa un meccanismo di reset pigro (Lazy Reset) per azzerare i contatori senza
     necessità di task background continui.
 
+    Non implementa `RateLimiterProtocol`: usato solo per throttling locale diretto (subscribe WS),
+    non componibile con `ResilientRateLimiter`.
+
     Attributes:
         capacity (int): Numero massimo di azioni permesse nella finestra temporale.
         window_sec (float): Durata della finestra temporale espressa in secondi.
@@ -703,13 +934,21 @@ class LocalFixedWindow:
         """Inizializza il contatore a finestra fissa in-memory.
 
         Args:
-            capacity (int): Capacità massima del contatore prima del blocco.
-            window_sec (float): Ampiezza della finestra temporale in secondi (es. 3600 per 1h).
+            capacity (int): Capacità massima del contatore prima del blocco (>= 1).
+            window_sec (float): Ampiezza della finestra temporale in secondi (> 0, es. 3600 per 1h).
             name (str, optional): Nome dell'istanza per il logging. Default a "FixedWindow".
+
+        Raises:
+            ValueError: Se `capacity < 1` o `window_sec <= 0`.
         """
         self.capacity: int = capacity
         self.window_sec: float = window_sec
         self.name: str = name
+
+        if capacity < 1:
+            raise ValueError(f"capacity deve essere almeno 1, ricevuto {capacity}.")
+        if window_sec <= 0:
+            raise ValueError(f"window_sec deve essere > 0, ricevuto {window_sec}.")
 
         self._count: int = 0
         #: Contatore delle azioni/richieste accumulate all'interno della finestra corrente.
@@ -719,6 +958,18 @@ class LocalFixedWindow:
 
         self._lock: asyncio.Lock = asyncio.Lock()
         #: Lock asincrono per prevenire race condition sul controllo, l'incremento e il reset del contatore.
+
+    async def ping(self) -> None:
+        """No-op: il fallback locale non ha connettività da verificare."""
+        return None
+
+    async def peek(self) -> int:
+        """Ritorna i token disponibili senza modificare il contatore."""
+        async with self._lock:
+            now = time.monotonic()
+            if now - self._window_start >= self.window_sec:
+                return self.capacity
+            return self.capacity - self._count
 
     async def check_and_acquire(self, amount: int = 1) -> bool:
         """Verifica la disponibilità di token ed eventuale incremento del contatore.
@@ -733,12 +984,19 @@ class LocalFixedWindow:
         Returns:
             bool: `True` se l'operazione è stata autorizzata ed allocata, `False` se il
                 limite massimo della finestra verrebbe superato.
+
+        Raises:
+            ValueError: Se `amount` è negativo o supera `capacity`.
         """
         if amount < 0:
             raise ValueError(f"amount non può essere negativo, ricevuto {amount}.")
         elif amount > self.capacity:
             raise ValueError(
                 f"amount ({amount}) supera la capacità ({self.capacity}).")
+        elif amount == 0:
+            # Shortcut: zero richieste non consuma nulla, restituisce lo stato attuale
+            return True
+        
         async with self._lock:
             now = time.monotonic()
             
@@ -780,21 +1038,25 @@ class LocalTokenBucket:
         name (str): Identificativo logico del bucket per scopi di logging e tracciabilità.
     """
 
-    def __init__(self, rate: float, capacity: int, name: str = "TokenBucket") -> None:
+    def __init__(self, rate: float, capacity: int, name: str = "TokenBucket",
+                 *, jitter_cap_sec: float = 0.005) -> None:
         """Inizializza il bucket locale validando i parametri di rate e capacità.
 
         Args:
             rate (float): Numero di token rigenerati al secondo (> 0).
             capacity (int): Numero massimo di token accumulabili (>= 1).
-            name (str, optional): Nome del bucket per il logging. Defaults to "TokenBucket".
+            name (str, optional): Nome del bucket per il logging. Default a `"TokenBucket"`.
+            jitter_cap_sec (float, optional): Jitter massimo in secondi aggiunto alle attese
+                in caso di esaurimento token (>= 0). Default a 0.005.
 
         Raises:
-            ValueError: Se `rate` è <= 0 o se `capacity` è < 1.
+            ValueError: Se `rate <= 0`, `capacity < 1` o `jitter_cap_sec < 0`.
         """
         if rate <= 0:
             raise ValueError(f"rate deve essere > 0, ricevuto {rate}.")
         if capacity < 1:
             raise ValueError(f"capacity deve essere >= 1, ricevuto {capacity}.")
+
         self.rate = rate
         self.capacity = capacity
         self.name = name
@@ -808,15 +1070,34 @@ class LocalTokenBucket:
         self._lock: asyncio.Lock = asyncio.Lock()
         #: Lock asincrono per prevenire race condition su _tokens e _last_refill.
 
-    async def acquire(self, requested: int = 1) -> None:
+        if jitter_cap_sec < 0:
+            raise ValueError(f"jitter_cap_sec non può essere negativo, ricevuto {jitter_cap_sec}.")
+        self._jitter_cap_sec = jitter_cap_sec
+    
+    async def ping(self) -> None:
+            """No-op: il fallback locale non ha connettività da verificare."""
+            return None
+
+    async def peek(self) -> float:
+        """Ritorna i token disponibili con refill calcolato, senza consumare."""
+        async with self._lock:
+            now = time.monotonic()
+            elapsed = now - self._last_refill
+            calculated_tokens = self._tokens + elapsed * self.rate
+            return min(float(self.capacity), calculated_tokens)
+
+    async def acquire(self, requested: int = 1) -> float:
         """Acquisisce in modo asincrono la quantità di token richiesta.
 
         Se i token disponibili nel bucket non sono sufficienti, il metodo sospende l'esecuzione
-        (`asyncio.sleep`) per il tempo esatto necessario alla rigenerazione della quota mancante,
+        (`asyncio.sleep`) per il tempo necessario alla rigenerazione della quota mancante,
         rilasciando il lock durante l'attesa.
 
         Args:
-            requested (int, optional): Numero di token da acquisire. Defaults to 1.
+            requested (int, optional): Numero di token da acquisire. Default a 1.
+
+        Returns:
+            float: Numero di token residui nel bucket dopo il consumo.
 
         Raises:
             ValueError: Se `requested` è negativo o se supera la capacità totale (`capacity`)
@@ -828,6 +1109,9 @@ class LocalTokenBucket:
             raise ValueError(
                 f"requested ({requested}) supera la capacità ({self.capacity}): "
                 "il bucket non potrà mai soddisfarla.")
+        elif requested == 0:
+            # Shortcut: zero richieste non consuma nulla, restituisce lo stato attuale
+            return await self.peek()
 
         while True:
             async with self._lock:
@@ -835,13 +1119,14 @@ class LocalTokenBucket:
                 ok, wait = self._check_under_lock(now, requested)
                 if ok:
                     self._commit_under_lock(requested)
-                    return
-                
-                logger.debug(
-                    "[%s] Rate locale esaurito. Attesa %.3fs per %d token "
-                    "(disponibili: %.2f/%d).",
-                    self.name, wait, requested, self._tokens, self.capacity,
-                )
+                    return self.remaining()
+
+            wait = _with_jitter(wait, max_perc=100, cap_sec=self._jitter_cap_sec)
+            logger.debug(
+                "[%s] Rate locale esaurito. Attesa %.3fs per %d token "
+                "(disponibili: %.2f/%d).",
+                self.name, wait, requested, self._tokens, self.capacity,
+            )
 
             await asyncio.sleep(wait)
 
@@ -874,7 +1159,7 @@ class LocalTokenBucket:
         """Token residui dopo l'ultimo commit. Solo per introspezione."""
         return self._tokens
 
-class ResilientRateLimiter:
+class ResilientRateLimiter(Generic[T]):
     """Wrapper di composizione per il rate limiting con pattern Circuit Breaker integrato.
 
     Instrada le richieste primariamente verso il rate limiter distribuito (`primary`).
@@ -883,21 +1168,26 @@ class ResilientRateLimiter:
     trasparentemente tutte le chiamate successive sul componente di `fallback` in-memory.
 
     Attributes:
-        primary (Any): Rate limiter principale centralizzato (es. `RedisTokenBucket`).
-        fallback (Any): Rate limiter secondario locale (es. `LocalTokenBucket`).
+        primary (RateLimiterProtocol[T]): Rate limiter principale centralizzato
+            (es. `RedisTokenBucket`) il cui metodo `acquire` ritorna `T`.
+        fallback (RateLimiterProtocol[T]): Rate limiter secondario locale
+            (es. `LocalTokenBucket`) il cui metodo `acquire` ritorna `T`.
         cooldown_sec (float): Finestra temporale di degradazione (in secondi) prima di ritentare il primary.
     """
 
-    def __init__(self, primary: Any, fallback: Any, cooldown_sec: float = 5.0):
+    def __init__(self, primary: RateLimiterProtocol[T], fallback: RateLimiterProtocol[T], cooldown_sec: float = 5.0):
         """Inizializza il wrapper di resilienza.
 
+        Il `primary` e il `fallback` devono avere un metodo `acquire` che ritorni
+        lo stesso tipo di output `T`.
+
         Args:
-            primary (Any): Istanza del rate limiter distribuito primario.
-            fallback (Any): Istanza del rate limiter locale da usare come fallback.
-            cooldown_sec (float, optional): Durata in secondi dello stato di degradazione. Defaults to 5.0.
+            primary (RateLimiterProtocol[T]): Istanza del rate limiter distribuito primario.
+            fallback (RateLimiterProtocol[T]): Istanza del rate limiter locale da usare come fallback.
+            cooldown_sec (float, optional): Durata in secondi dello stato di degradazione. Default a 5.0.
 
         Raises:
-            ValueError: Se `cooldown_sec` è un valore negativo.
+            ValueError: Se `cooldown_sec` è negativo.
         """
         if cooldown_sec < 0:
             raise ValueError("cooldown_sec non può essere negativo.")
@@ -908,8 +1198,51 @@ class ResilientRateLimiter:
         self._degraded_until: float = 0.0
         #: Timestamp (float) monotonic che indica il limite temporale
         # dello stato di circuito aperto (degraded mode).
+        self._probing = False   # ← nuovo, serve per fare da sonda
 
-    async def acquire(self, *args, **kwargs):
+    def _is_degraded(self, now: float) -> bool:
+        """Funzione helper che valuta se il circuito è degradato"""
+        return self._degraded_until > 0.0 and now < self._degraded_until
+
+    async def ping(self) -> bool | None:
+        """Verifica la connettività verso il rate limiter primario.
+
+        Se il circuito è aperto (degraded), ritorna `None` senza interrogare il primary.
+        In caso contrario, tenta di pingare il primary; se questo solleva un errore
+        di infrastruttura (`redis.RedisError`), ritorna `None`.
+
+        Returns:
+            bool | None: `True` se il primary risponde, `None` se il circuito è degradato
+        """
+        if self._is_degraded(now=time.monotonic()):
+            return await self.fallback.ping()
+        try:
+            return await self.primary.ping()
+        except redis.RedisError:
+            return await self.fallback.ping()
+
+    async def peek(self, *args, **kwargs) -> T:
+        """Legge lo stato corrente senza consumare quote né estendere il TTL.
+
+        Preferisce il `primary` (fonte di verità distribuita). Se il circuito è aperto
+        o il `primary` solleva `redis.RedisError`, interroga il `fallback` locale. Non
+        altera lo stato del circuit breaker.
+
+        Args:
+            *args (Any): Argomenti posizionali inoltrati al metodo `peek` sottostante.
+            **kwargs (Any): Argomenti nominali inoltrati al metodo `peek` sottostante.
+
+        Returns:
+            T: Stato residuo restituito dal limiter interrogato.
+        """
+        if self._is_degraded(now=time.monotonic()):
+            return await self.fallback.peek(*args, **kwargs)
+        try:
+            return await self.primary.peek(*args, **kwargs)
+        except redis.RedisError:
+            return await self.fallback.peek(*args, **kwargs)
+
+    async def acquire(self, *args, **kwargs) -> T:
         """Esegue l'acquisizione delle quote dal limiter attivo.
 
         Sottopone l'operazione al `fallback` se il circuito è aperto (in stato degraded).
@@ -922,120 +1255,278 @@ class ResilientRateLimiter:
             **kwargs (Any): Argomenti chiave/valore inoltrati al metodo `acquire` sottostante.
 
         Returns:
-            Any: Il risultato restituito dall'operazione `acquire` (es. `None` o dizionario di stato).
+            T: Il risultato restituito dall'operazione `acquire` (es. remaining o dizionario di stato).
         """
-        if time.monotonic() < self._degraded_until:
+        # 1. Cooldown attivo → fallback immediato
+        if self._is_degraded(now=time.monotonic()):
             return await self.fallback.acquire(*args, **kwargs)
 
-        try:
-            result = await self.primary.acquire(*args, **kwargs)
-            if self._degraded_until > 0.0:
+        # 2. Circuito half-open (cooldown scaduto) → una sola sonda su primary
+        if self._degraded_until > 0.0:
+            
+            # Qualcuno sta già sondando, uso il fallback
+            if self._probing:
+                return await self.fallback.acquire(*args, **kwargs)
+
+            # 3. Divento io la sonda
+            self._probing = True
+            try:
+                await self.primary.ping()
+            except redis.RedisError as e:
+                logger.debug("Rate limiter: probe fallito, degraded per altri %.1fs. Causa: %s",
+                 self.cooldown_sec, e)
+                self._degraded_until = time.monotonic() + self.cooldown_sec
+                return await self.fallback.acquire(*args, **kwargs)
+            
+            # successo: chiudo il circuito
+            else:
                 logger.info("Rate limiter: primary recuperato, circuito chiuso.")
                 self._degraded_until = 0.0
-            return result
+            finally:
+                self._probing = False
+
+        # 4. Circuito chiuso (stato normale) → chiamate concorrenti libere su primary
+        try:
+            return await self.primary.acquire(*args, **kwargs)
+        # Ci sono problemi, apriamo il circuito!
         except redis.RedisError as e:
-            logger.warning(
-                "Rate limiter: primary irraggiungibile, degraded mode per %.1fs. Causa: %s",
-                self.cooldown_sec, e,
-            )
+            logger.warning("Rate limiter: primary irraggiungibile, degraded mode per %.1fs. Causa: %s",
+                self.cooldown_sec, e,)
             self._degraded_until = time.monotonic() + self.cooldown_sec
             return await self.fallback.acquire(*args, **kwargs)
 
-# core/rate_limiter.py — factory functions
+# factory functions
 
-def _local_rate(rate: float, safety_factor: float, expected_workers: int) -> float:
-    """Calcola il rate per worker applicando un fattore di sicurezza conservativo.
+def _validate_scaling(expected_workers: int, safety_factor: float) -> None:
+    """Valida i parametri di ripartizione del carico per i limiter di fallback.
+
+    Args:
+        expected_workers (int): Numero totale di worker concorrenti stimati (>= 1).
+        safety_factor (float): Fattore conservativo in `(0.0, 1.0]`.
+
+    Raises:
+        ValueError: Se `expected_workers < 1` o `safety_factor` non è in `(0, 1]`.
+    """
+    if expected_workers < 1:
+        raise ValueError(f"expected_workers deve essere >= 1, ricevuto {expected_workers}.")
+    if not (0.0 < safety_factor <= 1.0):
+        raise ValueError(f"safety_factor deve essere in (0, 1], ricevuto {safety_factor}.")
+
+def _validate_jitter(jitter_cap_sec: float, local_jitter_cap_sec: float) -> None:
+    """Valida i limiti massimi di jitter per i limiter primario e di fallback.
+
+    Args:
+        jitter_cap_sec (float): Jitter massimo in secondi per il limiter primario (>= 0).
+        local_jitter_cap_sec (float): Jitter massimo in secondi per il limiter locale
+            di fallback (>= 0).
+
+    Raises:
+        ValueError: Se `jitter_cap_sec < 0` o `local_jitter_cap_sec < 0`.
+    """
+    if jitter_cap_sec < 0:
+        raise ValueError(f"jitter_cap_sec non può essere negativo, ricevuto {jitter_cap_sec}.")
+    if local_jitter_cap_sec < 0:
+        raise ValueError(f"local_jitter_cap_sec non può essere negativo, ricevuto {local_jitter_cap_sec}.")
+
+
+def _scaled_rate(rate: float, safety_factor: float, expected_workers: int) -> float:
+    """Calcola il rate per singolo worker applicando il fattore di sicurezza.
+
+    Nota:
+        Si assume che i parametri siano già stati validati tramite `_validate_scaling`.
 
     Args:
         rate (float): Rate nominale complessivo consentito dall'exchange.
-        safety_factor (float): Quota percentuale di sicurezza (es. 0.8 per 80%).
-        expected_workers (int): Numero totale di processi/worker concorrenti stimati.
+        safety_factor (float): Quota percentuale di sicurezza in `(0, 1]` (es. 0.8 per 80%).
+        expected_workers (int): Numero totale di processi/worker concorrenti stimati (> 0).
 
     Returns:
         float: Tasso massimo calcolato per la singola istanza locale.
+
+    Raises:
+        ZeroDivisionError: Se `expected_workers == 0`.
     """
     return rate * safety_factor / expected_workers
 
+def _scaled_capacity(capacity: int, safety_factor: float, expected_workers: int) -> int:
+    """Calcola la capacità di burst per il fallback locale, garantendo almeno 1 unità.
+
+    Nota:
+        Si assume che i parametri siano già stati validati tramite `_validate_scaling`.
+
+    Args:
+        capacity (int): Capacità nominale globale del bucket.
+        safety_factor (float): Fattore conservativo in `(0, 1]`.
+        expected_workers (int): Numero totale di worker concorrenti stimati (> 0).
+
+    Returns:
+        int: Capacità locale arrotondata per difetto, con limite inferiore pari a 1.
+
+    Raises:
+        ZeroDivisionError: Se `expected_workers == 0`.
+    """
+    scaled = int(capacity * safety_factor / expected_workers)
+    return scaled if scaled >= 1 else 1
+
 def build_resilient_token_bucket(redis_client: redis.Redis, key: str, rate: float, capacity: int,
-    *, expected_workers: int, safety_factor: float = 0.8, cooldown_sec: float = 5.0,) -> ResilientRateLimiter:
+    *, expected_workers: int, safety_factor: float = 0.8, cooldown_sec: float = 5.0,
+    max_requested_weight: int = 1, jitter_cap_sec: float = 0.02, local_jitter_cap_sec: float = 0.003,
+    exchange: str = "__single__",) -> ResilientRateLimiter[float]:
     """Costruisce un `ResilientRateLimiter` basato su algoritmo Token Bucket.
 
     Configura un `RedisTokenBucket` come primario e scala automaticamente la quota per il
     `LocalTokenBucket` di fallback in base al numero di worker e al fattore di sicurezza.
 
     Args:
-        redis_client (Any): Istanza del client Redis (asincrona secondo l'SDK).
+        redis_client (redis.Redis): Istanza del client Redis asincrono.
         key (str): Chiave/identificatore unico della risorsa sottoposta a rate limit.
         rate (float): Tasso teorico globale di rigenerazione token (token/sec).
         capacity (int): Capacità globale del burst (token massimi).
-        expected_workers (int): Numero stimato di worker attivi per la ripartizione del fallback.
-        safety_factor (float, optional): Margine conservativo per prevenire sforamenti globali
-            durante il partizionamento locale. Defaults to 0.8 (80%).
-        cooldown_sec (float, optional): Intervallo di isolamento Redis in caso di errori di rete. Defaults to 5.0.
+        expected_workers (int): Numero stimato di worker attivi per la ripartizione del fallback (>= 1).
+        safety_factor (float, optional): Margine conservativo in `(0, 1]` per prevenire sforamenti
+            globali durante il partizionamento locale. Default a 0.8.
+        cooldown_sec (float, optional): Intervallo in secondi di isolamento Redis in caso di errori
+            di rete (>= 0). Default a 5.0.
+        max_requested_weight (int, optional): Peso massimo richiedibile in una singola chiamata `acquire`,
+            usato per verificare che la capacità locale scalata sia sufficiente. Default a 1.
+        jitter_cap_sec (float, optional): Jitter massimo in secondi per il limiter primario (>= 0).
+            Default a 0.02.
+        local_jitter_cap_sec (float, optional): Jitter massimo in secondi per il fallback locale (>= 0).
+            Default a 0.003.
+        exchange (str, optional): Nome identificativo dell'exchange usato come hash tag Redis Cluster.
+            Default a `"__single__"`.
 
     Returns:
-        ResilientRateLimiter: Istanza del rate limiter resiliente pronta all'uso.
+        ResilientRateLimiter[float]: Istanza del rate limiter resiliente pronta all'uso.
+
+    Raises:
+        ValueError: Se i parametri di scaling, jitter, bucket, `cooldown_sec` o `exchange` non
+            sono validi, oppure se la capacità locale scalata risulta inferiore a `max_requested_weight`.
     """
-    primary = RedisTokenBucket(redis_client, key=key, rate=rate, capacity=capacity)
+    _validate_scaling(expected_workers=expected_workers, safety_factor=safety_factor)
+    _validate_jitter(jitter_cap_sec=jitter_cap_sec, local_jitter_cap_sec=local_jitter_cap_sec)
+    primary = RedisTokenBucket(redis_client, key=key, rate=rate, capacity=capacity,
+                               jitter_cap_sec=jitter_cap_sec,  exchange=exchange)
+
+    local_capacity = _scaled_capacity(capacity, safety_factor, expected_workers)
+    if local_capacity < max_requested_weight:
+        raise ValueError(
+            f"local_capacity={local_capacity} < max_requested_weight={max_requested_weight}. "
+            f"Riduci expected_workers ({expected_workers}) o aumenta capacity/safety_factor."
+        )
+
     fallback = LocalTokenBucket(
-        rate=_local_rate(rate, safety_factor, expected_workers),
-        capacity=max(1, int(capacity * safety_factor / expected_workers)),
-        name=key,
+        rate=_scaled_rate(rate, safety_factor, expected_workers),
+        capacity=local_capacity, name=key, jitter_cap_sec= local_jitter_cap_sec
     )
     return ResilientRateLimiter(primary, fallback, cooldown_sec=cooldown_sec)
 
 def build_resilient_sliding_window(redis_client: redis.Redis, key: str, limit: int, window_ms: int,
-    *, expected_workers: int, safety_factor: float = 0.8, cooldown_sec: float = 5.0,) -> ResilientRateLimiter:
-    """Costruisce un `ResilientRateLimiter` basato su algoritmo Sliding Window Log/Counter.
+    *, expected_workers: int, safety_factor: float = 0.8, cooldown_sec: float = 5.0,
+    max_requested_weight: int =1, jitter_cap_sec: float = 0.5, local_jitter_cap_sec: float = 0.002,
+    exchange: str = "__single__",) -> ResilientRateLimiter[int]:
+    """Costruisce un `ResilientRateLimiter` basato su algoritmo Sliding Window.
+
+    Configura un `RedisSlidingWindow` come primario e scala automaticamente il limite per il
+    `LocalSlidingWindow` di fallback in base al numero di worker e al fattore di sicurezza.
 
     Args:
-        redis_client (Any): Istanza del client Redis.
+        redis_client (redis.Redis): Istanza del client Redis asincrono.
         key (str): Chiave/identificatore unico della risorsa.
         limit (int): Numero massimo di richieste consentite nella finestra temporale.
         window_ms (int): Ampiezza della finestra temporale espressa in millisecondi.
-        expected_workers (int): Numero stimato di worker attivi per la ripartizione del fallback.
-        safety_factor (float, optional): Margine conservativo sul limite locale. Defaults to 0.8.
-        cooldown_sec (float, optional): Durata della degraded mode su errore Redis. Defaults to 5.0.
+        expected_workers (int): Numero stimato di worker attivi per la ripartizione del fallback (>= 1).
+        safety_factor (float, optional): Margine conservativo in `(0, 1]` sul limite locale. Default a 0.8.
+        cooldown_sec (float, optional): Durata in secondi della degraded mode su errore Redis (>= 0).
+            Default a 5.0.
+        max_requested_weight (int, optional): Peso massimo richiedibile in una singola chiamata `acquire`,
+            usato per verificare che la capacità locale scalata sia sufficiente. Default a 1.
+        jitter_cap_sec (float, optional): Jitter massimo in secondi per il limiter primario (>= 0).
+            Default a 0.5.
+        local_jitter_cap_sec (float, optional): Jitter massimo in secondi per il fallback locale (>= 0).
+            Default a 0.002.
+        exchange (str, optional): Nome identificativo dell'exchange usato come hash tag Redis Cluster.
+            Default a `"__single__"`.
 
     Returns:
-        ResilientRateLimiter: Istanza del rate limiter resiliente configurata con Sliding Window.
+        ResilientRateLimiter[int]: Istanza del rate limiter resiliente configurata con Sliding Window.
+
+    Raises:
+        ValueError: Se i parametri di scaling, jitter, limiter, `cooldown_sec` o `exchange` non
+            sono validi, oppure se la capacità locale scalata risulta inferiore a `max_requested_weight`.
     """
-    primary = RedisSlidingWindow(redis_client, key=key, limit=limit, window_ms=window_ms)
-    fallback = LocalSlidingWindow(capacity=max(1, int(limit * safety_factor / expected_workers)),
-        window_sec=window_ms / 1000.0, name=key,)
+    _validate_scaling(expected_workers=expected_workers, safety_factor=safety_factor)
+    _validate_jitter(jitter_cap_sec=jitter_cap_sec, local_jitter_cap_sec=local_jitter_cap_sec)
+    primary = RedisSlidingWindow(redis_client, key=key, limit=limit, window_ms=window_ms,
+                                 jitter_cap_sec=jitter_cap_sec,  exchange=exchange)
+    
+    local_capacity = _scaled_capacity(limit, safety_factor, expected_workers)
+    if local_capacity < max_requested_weight:
+        raise ValueError(
+            f"local_capacity={local_capacity} < max_requested_weight={max_requested_weight}. "
+            f"Riduci expected_workers ({expected_workers}) o aumenta capacity/safety_factor."
+        )
+    
+    fallback = LocalSlidingWindow(capacity=local_capacity,
+        window_sec=window_ms / 1000.0, name=key, jitter_cap_sec= local_jitter_cap_sec)
     return ResilientRateLimiter(primary, fallback, cooldown_sec=cooldown_sec)
 
-def build_resilient_manager(redis_client: redis.Redis, exchange: str, buckets: dict[str, tuple[int, int]],
-    *, expected_workers: int, safety_factor: float = 0.8, cooldown_sec: float = 5.0,) -> ResilientRateLimiter:
+def build_resilient_sliding_window_manager(redis_client: redis.Redis, exchange: str, buckets: dict[str, tuple[int, int]],
+    *, expected_workers: int, safety_factor: float = 0.8, cooldown_sec: float = 5.0,
+    max_requested_weight: int = 1, jitter_cap_sec: float = 0.5, local_jitter_cap_sec: float = 0.002,) -> ResilientRateLimiter[dict[str,int]]:
     """Costruisce un gestore di rate limit multi-bucket (es. peso/endpoint multipli) resiliente.
 
-    Mappa un insieme di regole distribuite su un `RateLimitManager` e genera un componente
-    `_LocalManagerFallback` per coordinare i singoli bucket in-memory durante le interruzioni di Redis.
+    Mappa un insieme di regole distribuite su un `SlidingWindowManager` e genera un componente
+    `_LocalSlidingWindowManagerFallback` per coordinare i singoli bucket in-memory durante le
+    interruzioni di Redis.
 
     Args:
-        redis_client (Any): Istanza del client Redis.
-        exchange (str): Nome o identificatore dell'exchange di destinazione.
-        buckets (Dict[str, Tuple[int, int]]): Mappa nel formato `{nome_bucket: (limite, finestra_ms)}`.
-        expected_workers (int): Numero totale di worker concorrenti nell'architettura.
-        safety_factor (float, optional): Fattore di riduzione quota per i bucket di fallback. Defaults to 0.8.
-        cooldown_sec (float, optional): Tempo di ripristino per tentare la riconnessione a Redis. Defaults to 5.0.
+        redis_client (redis.Redis): Istanza del client Redis asincrono.
+        exchange (str): Nome o identificatore dell'exchange di destinazione (usato come hash tag Redis).
+        buckets (dict[str, tuple[int, int]]): Mappa nel formato `{nome_bucket: (limite, finestra_ms)}`.
+        expected_workers (int): Numero totale di worker concorrenti nell'architettura (>= 1).
+        safety_factor (float, optional): Fattore di riduzione quota in `(0, 1]` per i bucket di fallback.
+            Default a 0.8.
+        cooldown_sec (float, optional): Tempo in secondi di isolamento prima di ritentare la riconnessione
+            a Redis (>= 0). Default a 5.0.
+        max_requested_weight (int, optional): Peso massimo richiedibile in una singola chiamata `acquire`,
+            usato per verificare che il limite locale più restrittivo sia sufficiente. Default a 1.
+        jitter_cap_sec (float, optional): Jitter massimo in secondi per il manager primario (>= 0).
+            Default a 0.5.
+        local_jitter_cap_sec (float, optional): Jitter massimo in secondi per il coordinatore locale (>= 0).
+            Default a 0.002.
 
     Returns:
-        ResilientRateLimiter: Manager composito pronto a gestire acquisizioni arbitrarie multi-bucket.
+        ResilientRateLimiter[dict[str, int]]: Manager composito pronto a gestire acquisizioni arbitrarie multi-bucket.
+
+    Raises:
+        ValueError: Se i parametri di scaling, jitter, bucket, `cooldown_sec` o `exchange` non
+            sono validi, oppure se il limite locale minimo risulta inferiore a `max_requested_weight`.
     """
-    primary = RateLimitManager(redis_client, exchange=exchange)
+    if not buckets:
+        raise ValueError("buckets non può essere vuoto: registra almeno un limiter.")
+    _validate_scaling(expected_workers=expected_workers, safety_factor=safety_factor)
+    _validate_jitter(jitter_cap_sec=jitter_cap_sec, local_jitter_cap_sec=local_jitter_cap_sec)
+    primary = SlidingWindowManager(redis_client, exchange=exchange, jitter_cap_sec=jitter_cap_sec)
+    local_buckets: dict[str, tuple[int, int]] = dict()
+    min_local_limit: int = 0
     for name, (limit, window_ms) in buckets.items():
         primary.add_limiter(name, limit=limit, window_ms=window_ms)
+        local_limit = _scaled_capacity(capacity=limit, safety_factor=safety_factor, expected_workers=expected_workers)
+        if min_local_limit > local_limit or min_local_limit == 0:
+            min_local_limit = local_limit
+        local_buckets[name] = (local_limit, window_ms)
 
-    fallback = _LocalManagerFallback(
-        buckets=buckets,
-        expected_workers=expected_workers,
-        safety_factor=safety_factor,
-    )
+    if min_local_limit < max_requested_weight:
+        raise ValueError(
+            f"min_local_limit={min_local_limit} < max_requested_weight={max_requested_weight}. "
+            f"Riduci expected_workers ({expected_workers}) o aumenta capacity/safety_factor."
+        )
+    fallback = _LocalSlidingWindowManagerFallback(buckets=local_buckets, jitter_cap_sec=local_jitter_cap_sec)
     return ResilientRateLimiter(primary, fallback, cooldown_sec=cooldown_sec)
 
-class _LocalManagerFallback:
-    """Coordinatore locale di fallback per RateLimitManager, atomico su multi-bucket.
+class _LocalSlidingWindowManagerFallback:
+    """Coordinatore locale di fallback per SlidingWindowManager, atomico su multi-bucket.
 
     Implementa il pattern dry-run/commit (ADR-0009) speculare allo script Lua del
     primary: acquisisce i lock di tutti i bucket in ordine alfabetico, esegue il
@@ -1047,14 +1538,18 @@ class _LocalManagerFallback:
     coinvolgono set di bucket parzialmente sovrapposti (es. {a,b} e {b,c}).
     """
 
-    def __init__(self, buckets: dict[str, tuple[int, int]], expected_workers: int, safety_factor: float) -> None:
-        """Inizializza un insieme di `LocalSlidingWindow` derivati dalla mappa dei bucket.
-        
+    def __init__(self, buckets: dict[str, tuple[int, int]], *, jitter_cap_sec: float = 0.002) -> None:
+        """Inizializza i limiter `LocalSlidingWindow` a partire dalla mappa già scalata.
 
         Args:
-            buckets (Dict[str, Tuple[int, int]]): Configurazione dei bucket `{nome: (limite, finestra_ms)}`.
-            expected_workers (int): Numero stimato di worker per il calcolo della quota locale.
-            safety_factor (float): Percentuale di tolleranza e sicurezza applicata ai limiti.
+            buckets (dict[str, tuple[int, int]]): Configurazione dei bucket locali nel
+                formato `{nome: (limite_locale, finestra_ms)}`.
+            jitter_cap_sec (float, optional): Jitter massimo in secondi applicato all'attesa
+                tra un retry multi-bucket e il successivo (>= 0). Default a 0.002.
+
+        Raises:
+            ValueError: Se `jitter_cap_sec < 0` oppure uno dei bucket ha `limite_locale < 1`
+                o `finestra_ms <= 0`.
         """
         self._local: dict[str, LocalSlidingWindow] = {}
         #: Mappa (Dict[str, LocalSlidingWindow]) dei limiter locali in-memory
@@ -1062,26 +1557,45 @@ class _LocalManagerFallback:
         
         for name, (limit, window_ms) in buckets.items():
             self._local[name] = LocalSlidingWindow(
-                capacity=max(1, int(limit * safety_factor / expected_workers)),
+                capacity=limit,
                 window_sec=window_ms / 1000.0,
                 name=name,
             )
 
+        if jitter_cap_sec < 0:
+            raise ValueError(f"jitter_cap_sec non può essere negativo, ricevuto {jitter_cap_sec}.")
+        self._jitter_cap_sec = jitter_cap_sec
+
+    async def ping(self) -> None:
+            """No-op: il fallback locale non ha connettività da verificare."""
+            return None
+
+    async def peek(self, *limiter_names: str) -> dict[str, int]:
+        """Stato dei limiter locali (best-effort: non atomico tra bucket)."""
+        for name in limiter_names:
+            if name not in self._local:
+                raise KeyError(f"Bucket '{name}' non registrato nel fallback locale.")
+        return {name: await self._local[name].peek() for name in limiter_names}
+
     async def acquire(self, *limiter_names: str, requested: int = 1) -> dict[str, int]:
         """Acquisisce atomicamente la quota da tutti i bucket richiesti.
+
         Implementa 2-Phase Locking e Dry-Run/Commit a specchio dello script Lua Redis.
 
         Args:
             *limiter_names (str): Nomi dei limiter su cui verificare e consumare la quota.
-            requested (int, optional): Unità di peso da consumare per ciascun limiter. Defaults to 1.
+            requested (int, optional): Unità di peso da consumare per ciascun limiter. Default a 1.
 
         Returns:
             dict[str, int]: Mappa `{nome: remaining_after_commit}` per ogni limiter.
 
         Raises:
             KeyError: Se viene richiesto un limiter non registrato nella mappa iniziale dei bucket.
-            ValueError: Se `requested` supera la capacità locale di un bucket.
+            ValueError: Se `requested` è negativo o supera la capacità locale di un bucket.
         """
+        if requested < 0:
+            raise ValueError(f"requested non può essere negativo, ricevuto {requested}.")
+
         for name in limiter_names:
             if name not in self._local:
                 raise KeyError(f"Bucket '{name}' non registrato nel fallback locale.")
@@ -1089,12 +1603,14 @@ class _LocalManagerFallback:
                 raise ValueError(f"requested ({requested}) supera la capacità del bucket '{name}' "
                     f"({self._local[name].capacity}).")
 
+        if requested == 0:
+            # Shortcut: zero richieste non consuma nulla, restituisce lo stato attuale
+            return await self.peek(*limiter_names)
+
         # Ordine deterministico per evitare deadlock tra set di bucket diversi
         names_sorted = sorted(set(limiter_names))
 
         while True:
-
-            now = time.monotonic()
             remaining_map: dict[str, int] = {}
             max_wait = 0.001
             can_proceed = True            
@@ -1104,6 +1620,7 @@ class _LocalManagerFallback:
 
                 for name in names_sorted:
                     await stack.enter_async_context(self._local[name].locked())
+                now = time.monotonic() # ← DOPO aver acquisito tutti i lock
             
                 # FASE 1: dry-run su tutti i bucket (i lock sono tenuti)
                 for name in names_sorted:
@@ -1122,13 +1639,15 @@ class _LocalManagerFallback:
                     return remaining_map
 
             # Lock rilasciati dall'AsyncExitStack prima dello sleep
+            max_wait = _with_jitter(max_wait, max_perc=100, cap_sec=self._jitter_cap_sec)
             logger.debug("Fallback multi-bucket limit hit. Attesa %.3fs prima del retry.", max_wait)
             await asyncio.sleep(max_wait)
 
 
 
 def build_resilient_token_bucket_manager(redis_client: redis.Redis, exchange: str, buckets: dict[str, tuple[float, int]],   # {name: (rate, capacity)}
-    *, expected_workers: int, safety_factor: float = 0.8, cooldown_sec: float = 5.0,) -> ResilientRateLimiter:
+    *, expected_workers: int, safety_factor: float = 0.8, cooldown_sec: float = 5.0,
+    max_requested_weight: int =1, jitter_cap_sec: float = 0.02, local_jitter_cap_sec: float = 0.005,) -> ResilientRateLimiter[dict[str,float]]:
     """Costruisce un `ResilientRateLimiter` basato su un gestore multi-bucket Token Bucket.
 
     Mappa un insieme di regole di rate limiting (espresse come tasso e capacità) su un
@@ -1137,28 +1656,51 @@ def build_resilient_token_bucket_manager(redis_client: redis.Redis, exchange: st
 
     Args:
         redis_client (redis.Redis): Istanza del client Redis per la gestione distribuita.
-        exchange (str): Nome o identificatore logico dell'exchange target.
+        exchange (str): Nome o identificatore logico dell'exchange target (usato come hash tag Redis).
         buckets (dict[str, tuple[float, int]]): Mappa della configurazione dei bucket
             nel formato `{nome_bucket: (rate, capacity)}`.
-        expected_workers (int): Numero totale di worker concorrenti previsti nell'architettura.
-        safety_factor (float, optional): Fattore conservativo per la ripartizione locale delle
-            quote (es. 0.8 per l'80%). Defaults to 0.8.
-        cooldown_sec (float, optional): Finestra temporale di isolamento Redis (in secondi)
-            in caso di errore di rete. Defaults to 5.0.
+        expected_workers (int): Numero totale di worker concorrenti previsti nell'architettura (>= 1).
+        safety_factor (float, optional): Fattore conservativo in `(0, 1]` per la ripartizione locale
+            delle quote. Default a 0.8.
+        cooldown_sec (float, optional): Finestra temporale in secondi di isolamento Redis in caso
+            di errore di rete (>= 0). Default a 5.0.
+        max_requested_weight (int, optional): Peso massimo richiedibile in una singola chiamata `acquire`,
+            usato per verificare che la capacità locale più restrittiva sia sufficiente. Default a 1.
+        jitter_cap_sec (float, optional): Jitter massimo in secondi per il manager primario (>= 0).
+            Default a 0.02.
+        local_jitter_cap_sec (float, optional): Jitter massimo in secondi per il coordinatore locale (>= 0).
+            Default a 0.005.
 
     Returns:
-        ResilientRateLimiter: Wrapper di resilienza pronto a gestire acquisizioni
-        concorrenti multi-bucket Token Bucket.
+        ResilientRateLimiter[dict[str, float]]: Wrapper di resilienza pronto a gestire acquisizioni
+            concorrenti multi-bucket Token Bucket.
+
+    Raises:
+        ValueError: Se i parametri di scaling, jitter, bucket, `cooldown_sec` o `exchange` non
+            sono validi, oppure se la capacità locale minima risulta inferiore a `max_requested_weight`.
     """
-    primary = TokenBucketManager(redis_client, exchange=exchange)
+    if not buckets:
+        raise ValueError("buckets non può essere vuoto: registra almeno un limiter.")
+    _validate_scaling(expected_workers=expected_workers, safety_factor=safety_factor)
+    _validate_jitter(jitter_cap_sec=jitter_cap_sec, local_jitter_cap_sec=local_jitter_cap_sec)
+    primary = TokenBucketManager(redis_client, exchange=exchange, jitter_cap_sec=jitter_cap_sec)
+    local_buckets: dict[str, tuple[float, int]] = dict()
+    min_local_capacity = 0
     for name, (rate, capacity) in buckets.items():
         primary.add_bucket(name, rate=rate, capacity=capacity)
+        local_rate = _scaled_rate(rate=rate, safety_factor=safety_factor, expected_workers=expected_workers)
+        local_capacity = _scaled_capacity(capacity=capacity, safety_factor=safety_factor, expected_workers=expected_workers)
+        if min_local_capacity > local_capacity or min_local_capacity == 0:
+            min_local_capacity = local_capacity
+        local_buckets[name] = (local_rate, local_capacity)
 
-    fallback = _LocalTokenBucketManagerFallback(
-        buckets=buckets,
-        expected_workers=expected_workers,
-        safety_factor=safety_factor,
-    )
+
+    if min_local_capacity < max_requested_weight:
+        raise ValueError(
+            f"min_local_capacity={min_local_capacity} < max_requested_weight={max_requested_weight}. "
+            f"Riduci expected_workers ({expected_workers}) o aumenta capacity/safety_factor."
+        )
+    fallback = _LocalTokenBucketManagerFallback(buckets=local_buckets, jitter_cap_sec=local_jitter_cap_sec)
     return ResilientRateLimiter(primary, fallback, cooldown_sec=cooldown_sec)
 
 
@@ -1172,14 +1714,18 @@ class _LocalTokenBucketManagerFallback:
 
     """
 
-    def __init__(self,buckets: dict[str, tuple[float, int]], expected_workers: int,
-        safety_factor: float,):
-        """Inizializza le istanze di `LocalTokenBucket` ridimensionando tassi e capacità.
+    def __init__(self,buckets: dict[str, tuple[float, int]],*, jitter_cap_sec: float = 0.005):
+        """Inizializza le istanze di `LocalTokenBucket` con tassi e capacità già scalati.
 
         Args:
-            buckets (dict[str, tuple[float, int]]): Configurazione dei bucket `{nome: (rate, capacity)}`.
-            expected_workers (int): Numero stimato di worker attivi per la ripartizione del carico.
-            safety_factor (float): Margine conservativo applicato a tassi e capacità locali.
+            buckets (dict[str, tuple[float, int]]): Configurazione dei bucket locali nel
+                formato `{nome: (rate_locale, capacity_locale)}`.
+            jitter_cap_sec (float, optional): Jitter massimo in secondi applicato all'attesa
+                tra un retry multi-bucket e il successivo (>= 0). Default a 0.005.
+
+        Raises:
+            ValueError: Se `jitter_cap_sec < 0` oppure uno dei bucket ha `rate_locale <= 0`
+                o `capacity_locale < 1`.
         """
         self._local: dict[str, LocalTokenBucket] = {}
         #: Mappa (dict[str, LocalTokenBucket]) dei bucket locali
@@ -1187,27 +1733,45 @@ class _LocalTokenBucketManagerFallback:
         
         for name, (rate, capacity) in buckets.items():
             self._local[name] = LocalTokenBucket(
-                rate=_local_rate(rate, safety_factor, expected_workers),
-                capacity=max(1, int(capacity * safety_factor / expected_workers)),
+                rate=rate,
+                capacity=capacity,
                 name=name,
             )
 
+        if jitter_cap_sec < 0:
+            raise ValueError(f"jitter_cap_sec non può essere negativo, ricevuto {jitter_cap_sec}.")
+        self._jitter_cap_sec = jitter_cap_sec
+
+    async def ping(self) -> None:
+            """No-op: il fallback locale non ha connettività da verificare."""
+            return None
+
+    async def peek(self, *bucket_names: str) -> dict[str, float]:
+        """Stato dei bucket locali (best-effort: non atomico tra bucket)."""
+        for name in bucket_names:
+            if name not in self._local:
+                raise KeyError(f"Bucket '{name}' non registrato nel fallback locale.")
+        return {name: await self._local[name].peek() for name in bucket_names}
+
     async def acquire(self, *bucket_names: str, requested: int = 1) -> dict[str, float]:
         """Acquisisce atomicamente la quota da tutti i bucket richiesti.
+
         Implementa 2-Phase Locking e Dry-Run/Commit a specchio dello script Lua Redis.
 
         Args:
             *bucket_names (str): Nomi dei bucket da cui consumare i token.
-            requested (int, optional): Numero di token da acquisire per ciascun bucket. Defaults to 1.
+            requested (int, optional): Numero di token da acquisire per ciascun bucket. Default a 1.
 
         Returns:
             dict[str, float]: Mappa `{nome: remaining_after_commit}` per ogni bucket.
 
         Raises:
             KeyError: Se un bucket non è registrato.
-            ValueError: Se `requested` supera la capacità locale di un bucket.
-
+            ValueError: Se `requested` è negativo o supera la capacità locale di un bucket.
         """
+        if requested < 0:
+            raise ValueError(f"requested non può essere negativo, ricevuto {requested}.")
+        
         for name in bucket_names:
             if name not in self._local:
                 raise KeyError(f"Bucket '{name}' non registrato nel fallback locale.")
@@ -1217,17 +1781,22 @@ class _LocalTokenBucketManagerFallback:
                     f"'{name}' ({self._local[name].capacity})."
                 )
 
+        if requested == 0:
+            # Shortcut: zero richieste non consuma nulla, restituisce lo stato attuale
+            return await self.peek(*bucket_names)
+
         names_sorted = sorted(set(bucket_names))
 
         while True:
-            now = time.monotonic()
             remaining_map: dict[str, float] = {}
             max_wait = 0.001
             can_proceed = True
 
             async with AsyncExitStack() as stack:
+
                 for name in names_sorted:
                     await stack.enter_async_context(self._local[name].locked())
+                now = time.monotonic() # ← DOPO aver acquisito tutti i lock
 
                 # FASE 1: dry-run (con refill idempotente)
                 for name in names_sorted:
@@ -1244,6 +1813,7 @@ class _LocalTokenBucketManagerFallback:
                         remaining_map[name] = self._local[name].remaining()
                     logger.debug("Fallback TokenBucketManager atomico success: %s", remaining_map,)
                     return remaining_map
-            
+
+            max_wait = _with_jitter(max_wait, max_perc=100, cap_sec=self._jitter_cap_sec)
             logger.debug("Fallback TokenBucket limit hit. Attesa %.3fs.", max_wait)
             await asyncio.sleep(max_wait)
