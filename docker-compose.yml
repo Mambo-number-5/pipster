@@ -1,15 +1,20 @@
 services:
   redis:
-    # Cambiamo l'immagine per includere i moduli RedisJSON e RedisSearch
     image: redis/redis-stack-server:latest
     container_name: pipster_redis
-    #command: redis-server --save 60 1 --loglevel warning
     ports:
       - "6379:6379"
     volumes:
       - redis_data:/data
+    environment:
+      REDIS_ARGS: >-
+        --bind 0.0.0.0
+        --protected-mode no
+        --appendonly yes
+        --appendfsync everysec
+        --save 60 1000
     restart: unless-stopped
-    healthcheck: # Aggiunta: controlla se Redis è davvero pronto
+    healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
@@ -17,6 +22,7 @@ services:
 
   ingestion:
     profiles: ["ingest"]
+    stop_grace_period: 35s
     build:
       context: .
       dockerfile: docker/bot.Dockerfile
@@ -33,9 +39,12 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - REDIS_SOCKET_TIMEOUT=10.0
+      - REDIS_SOCKET_CONNECT_TIMEOUT=10.0
       - PYTHONUNBUFFERED=1
+      - PYTHONPATH=/app
       - HOME=/home/pipster
-    command: python bitget_ingestion.py
+    command: python -m exchanges.bitget.main
     restart: unless-stopped
   bot:
     build:
@@ -43,6 +52,7 @@ services:
       dockerfile: docker/bot.Dockerfile
     image: pipster
     container_name: pipster_bot
+    stop_grace_period: 35s
     depends_on:
       redis:
         condition: service_healthy # Il bot parte solo quando il ping di redis risponde
@@ -56,8 +66,9 @@ services:
       - REDIS_PORT=6379
       - PYDEVD_DISABLE_FILE_VALIDATION=1  # Toglie il warning del debugger
       - PYTHONUNBUFFERED=1                # Log in tempo reale, vedi i print mano a mano che compaiono
+      - PYTHONPATH=/app
       - HOME=/home/pipster
-    command: python main.py
+    command: python -m exchanges.bitget.main
     restart: unless-stopped
 
 volumes:
