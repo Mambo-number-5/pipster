@@ -1,225 +1,357 @@
-# `docs/getting-started.md`
-
-Ecco il contenuto. È pensato per chi arriva al progetto la prima volta (anche te stesso tra sei mesi): porta da zero a worker in esecuzione in meno di 15 minuti.
-
-```markdown
 # Getting Started
 
-Guida rapida per installare, configurare e avviare Pipster in ambiente di sviluppo.
+> Guida operativa per avviare Pipster in locale o in un ambiente di sviluppo.
+> Per l'architettura: `docs/architecture/overview.md`.
+> Per l'ingestion engine: `ingestion.md`.
+> Per i client exchange: `exchanges/<exchange>/`.
 
-> **Stato attuale del progetto**: l'ingestion engine è in sviluppo attivo
-> (Fase A della [Roadmap](roadmap.md)). Le altre componenti (risk manager,
-> order executor, backtesting) sono pianificate.
+## 1. Prerequisiti
 
-## Prerequisiti
+| Componente     | Versione minima | Note                                                    |
+| -------------- | --------------- | ------------------------------------------------------- |
+| Python         | 3.11            | `asyncio.Task`, `X` or `Y` union types                  |
+| Docker         | 24.x            | Compose v2 (`docker compose`, non `docker-compose`)     |
+| Docker Compose | 2.20            | `stop_grace_period`, `profiles`                         |
+| Redis          | 7.x             | Immagine `redis/redis-stack-server` (include RedisJSON) |
 
-Assicurati di avere installato:
+**Non serve** installare Python o Redis sull'host: tutto gira in Docker. Il devcontainer (`.devcontainer/devcontainer.json`) fornisce l'ambiente di sviluppo completo (Python, estensioni VS Code, debugger).
 
-- **Python 3.11+** (per esecuzione locale senza Docker)
-- **Docker** e **Docker Compose v2** (raccomandato)
-- **Git**
-- **Redis Stack Server** (fornito via Docker, nessuna installazione locale richiesta)
-
-Verifica le versioni:
-
-```bash
-python --version    # >= 3.11
-docker --version    # >= 24
-docker compose version  # >= 2.20
-```
-
-## 1. Clona il repository
+## 2. Clonare e preparare
 
 ```bash
-git clone <url-repo> pipster
+git clone <repo>
 cd pipster
-```
-
-## 2. Configura le credenziali
-
-Copia il file di esempio e compila le variabili:
-
-```bash
 cp .env.example .env
 ```
 
-Apri `.env` con il tuo editor e imposta **almeno**:
+Apri `.env` e compila le sezioni descritte in §3.
+
+**Struttura del repository** (semplificata):
+
+```text
+pipster/
+├── core/                       # layer agnostici
+│   ├── base_ingestion.py       # BaseIngestionWorker
+│   ├── http_client.py          # AsyncHttpClient
+│   ├── ws_client.py            # AsyncWsClient
+│   ├── rate_limiter.py         # RateLimitManager + ResilientRateLimiter
+│   ├── models.py               # Candle, Liquidation
+│   └── exceptions.py           # eccezioni condivise
+├── exchanges/                  # adapter exchange-specifici
+│   └── bitget/
+│       ├── main.py             # ← bootstrap, entry point
+│       ├── bitget_rest.py
+│       ├── bitget_ws.py
+│       └── ingestion.py        # BitgetIngestionWorker
+├── tests/
+│   ├── unit/                   # logica pura, mock
+│   ├── integration/            # Redis reale, client mockati
+│   └── contract/               # contro endpoint reali (opt-in)
+├── docker/
+│   └── bot.Dockerfile
+├── docker-compose.yml
+├── docker-compose.override.yml
+├── .env
+├── .env.example
+└── main.py                     # (rimosso: ora in exchanges/bitget/main.py)
+```
+
+## 3. Configurazione
+
+### 3.1 `.env` — variabili comuni
+
+Queste variabili sono **agnostiche**: valgono per qualunque exchange.
 
 ```env
-# Credenziali Bitget (usa API demo per i primi test)
-BITGET_API_KEY=your_api_key_here
-BITGET_API_SECRET=your_api_secret_here
-BITGET_PASSPHRASE=your_passphrase_here
+# Mercato
+SYMBOL=BTCUSDT
+TIMEFRAME=1m
+INST_TYPE=SPOT
 
-# Redis (default: container interno)
-REDIS_HOST=redis
+# Ingestion
+WARMUP_CANDLES=1000
+RATE_LIMIT_EXPECTED_WORKERS=1
+RATE_LIMIT_FALLBACK_SAFETY_FACTOR=0.8
+RATE_LIMIT_FALLBACK_COOLDOWN_SEC=5.0
+
+# Redis
+REDIS_HOST=localhost
 REDIS_PORT=6379
 REDIS_DB=0
 
-# Simbolo e timeframe da tracciare
-SYMBOL=BTCUSDT
-TIMEFRAME=1m
-MARKET_TYPE=spot
+# Logging
+PIPSTER_LOG_LEVEL=INFO
 ```
 
-Per creare le API key:
-- **Produzione**: [Bitget API Management](https://www.bitget.com/api-doc/common/intro)
-- **Demo trading**: attiva la modalità demo nell'account, crea una Demo API Key,
-  e imposta `BITGET_DEMO=true` in `.env` (aggiunge l'header `paptrading: 1`).
+**`RATE_LIMIT_EXPECTED_WORKERS` è obbligatoria.** Senza, il bootstrap esce con exit 1 e messaggio esplicito. Vedi `core/rate-limiting.md` §4. In sviluppo (1 worker) metti `1`. In produzione, il numero di worker concorrenti che condividono il rate limiter (ADR-0004).
 
-> ⚠️ **Mai committare `.env`**. È già nel `.gitignore`. Se lo esponi per errore,
-> revoca immediatamente le chiavi da Bitget.
+**Default nel codice**: `os.getenv("SYMBOL", "BTCUSDT")` etc. Se una variabile manca, il default vive nel codice, non nel `.env`. Il `.env` è la "mappa" di ciò che è configurabile.
 
-## 3. Avvia Redis
+### 3.2 Bitget
 
-Redis è il cuore dell'hot layer: streams, rate limiter, live candles.
+Aggiungi al `.env`:
+
+```env
+BITGET_API_KEY=bg_xxxxxxxxxxxxx
+BITGET_API_SECRET=xxxxxxxxxxxxxxxx
+BITGET_PASSPHRASE=xxxxxxxx
+BITGET_DEMO=false
+BITGET_MAX_CANDLES=1000
+```
+
+**Credenziali**:
+
+- **Produzione**: pannello Bitget → API Key Management. Permessi **read-only** sono sufficienti per l'ingestion (endpoint pubblici non richiedono auth; le API key servono solo per il login WS privato, oggi non usato).
+- **Demo**: pannello Bitget → switch a Demo mode → API Key Management → crea Demo API Key. Le chiavi demo funzionano solo con `BITGET_DEMO=true`.
+
+**Valori ammessi**:
+
+| Variabile   | Valori                                                              | Note                                       |
+| ----------- | ------------------------------------------------------------------- | ------------------------------------------ |
+| `INST_TYPE` | `SPOT`, `USDT-FUTURES`, `COIN-FUTURES`, `USDC-FUTURES`              | Case-insensitive in ingresso, normalizzato |
+| `TIMEFRAME` | `1m`, `3m`, `5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `6h`, `12h`, `1d` | Mapping V3 automatico                      |
+
+Valori fuori da questi insiemi causano `ValueError` all'avvio, con messaggio che elenca i valori ammessi. La fonte di verità è in `exchanges/bitget/ingestion.py` (`_INTERVAL_V3`, `_INST_TYPE_V3`).
+
+**Nota su `BITGET_MAX_CANDLES`**: limite hard di Bitget V3 = 1000. Se imposti un valore maggiore, il client logga un WARNING e clampa a 1000.
+
+### 3.3 Redis — host e porta
+
+`REDIS_HOST=localhost` va bene per eseguire test da host (o dentro un devcontainer che espone la porta).
+
+Nel `docker-compose.yml`, il servizio `ingestion` **sovrascrive** questa variabile con `REDIS_HOST=redis` (hostname del servizio nel network Docker).
+Questo è l'unico caso di override nel compose: l'hostname dipende dall'orchestrazione, non dalla configurazione.
+
+## 4. Avvio
+
+### 4.1 Sviluppo (container di sviluppo con debugger)
 
 ```bash
-docker compose up -d redis
+docker compose up -d redis          # solo Redis
+docker compose up -d bot            # devcontainer (sleep infinity)
 ```
 
-Verifica che sia pronto:
+Apri VS Code → "Reopen in Container" → seleziona `bot`. Il container `pipster_bot` diventa il tuo ambiente di lavoro: Python, estensioni, debugger.
+
+Dal terminale integrato (dentro il container):
 
 ```bash
-docker compose exec redis redis-cli ping
-# Atteso: PONG
+# Esegui i test
+python -m unittest discover -s tests/unit -v
+
+# Avvia l'ingestion manualmente
+python -m exchanges.bitget.main
 ```
 
-## 4. Avvia il bot
+Per il debugger, seleziona il profilo **Debug current file** (o **Debug current test file**) in `launch.json` e premi F5 sul file desiderato.
 
-### Modalità sviluppo (con debugger remoto)
+### 4.2 Ingestion (container dedicato, senza devcontainer)
 
 ```bash
-docker compose --profile dev up
+docker compose --profile ingest up -d
 ```
 
-Il debugger ascolta su `localhost:5678`. Puoi collegarti da VS Code con la
-configurazione in `.vscode/launch.json`.
+Il profilo `ingest` attiva il servizio `ingestion`. Comando eseguito:
+`python -m exchanges.bitget.main`. Configurazione: `env_file: .env` + override `REDIS_HOST=redis`. Shutdown: `stop_grace_period: 30s`.
 
-### Modalità produzione (senza debugger)
+Log in tempo reale:
 
 ```bash
-docker compose up -d bot
+docker logs -f pipster_ingestion
 ```
 
-### Script di avvio rapido
-
-- **Linux/macOS**: `./scripts/avvia_bot.sh`
-- **Windows**: `scripts\avvia_bot.bat`
-
-## 5. Verifica che funzioni
-
-### Controlla i log
+### 4.3 Stop
 
 ```bash
-docker compose logs -f bot
+docker compose --profile ingest stop ingestion     # graceful (SIGTERM)
+docker compose --profile ingest down               # rimuove anche container
 ```
 
-Cosa cercare:
-- `🔥 [WARM-UP]` → inizio dello scarico storico
-- `✅ [WARM-UP] Sincronizzazione completata: N nuove candele` → storico caricato
-- `⚡ [LIVE] Avvio ascolto WebSocket in tempo reale...` → inizio del flusso live
+Il worker riceve `SIGTERM`, setta `stop_event`, chiude WS → REST → Redis nell'arco di 25s (limite `SHUTDOWN_TIMEOUT_SEC`). Se non basta, `SIGKILL` a 30s.
 
-### Ispeziona Redis
+## 5. Verifica
+
+### 5.1 Log di avvio
+
+Attesi nell'ordine (con `PIPSTER_LOG_LEVEL=INFO`):
+
+```text
+Avvio ingestion: BTCUSDT 1m SPOT (demo=false, workers=1)
+Warm-up: verifica stato per BTCUSDT 1m (spot)
+Warm-up: nessuno storico in DB, scarico ultime 1000 candele
+Warm-up: 1000 candele aggiunte (pagina di 1000)
+Warm-up completato, avvio live
+Sottoscrizione WS kline: spot / BTCUSDT / 1m
+WebSocket connesso: wss://ws.bitget.com/v3/ws/public
+```
+
+Se il warm-up logga `Warm-up fallito, proseguo in modalità degradata`, il worker parte senza storico. Verifica l'errore specifico nel traceback successivo.
+
+### 5.2 Redis: stream delle candele
 
 ```bash
-# Numero di candele nello stream
-docker compose exec redis redis-cli XLEN stream:market:spot:BTCUSDT:1m
-
-# Ultime 3 candele
-docker compose exec redis redis-cli XREVRANGE stream:market:spot:BTCUSDT:1m + - COUNT 3
-
-# Candela live corrente (Hash)
-docker compose exec redis redis-cli HGETALL live:market:spot:BTCUSDT:1m
+docker exec -it pipster_redis redis-cli -n 0 \
+    XRANGE stream:market:spot:BTCUSDT:1m - + COUNT 5
 ```
 
-Se vedi candele nello stream e la hash live aggiornarsi, il worker funziona.
+Atteso: 5 elementi con ID `{timestamp}-0` e campi `symbol`, `timestamp`, `open`, `high`, `low`, `close`, `volume_base`, `volume_quote`.
 
-## 6. Ferma il bot
+Verifica che i timestamp siano in ordine crescente e che le candele più recenti abbiano un timestamp vicino a "adesso" (entro pochi timeframe).
+
+### 5.3 Redis: hash della candela live
 
 ```bash
-# Ferma i container (mantiene i dati Redis nel volume)
-docker compose down
-
-# Ferma e cancella anche i dati Redis
-docker compose down -v
+docker exec -it pipster_redis redis-cli -n 0 \
+    HGETALL live:market:spot:BTCUSDT:1m
 ```
 
-Il worker gestisce `SIGTERM`/`SIGINT` per uno shutdown pulito: chiude WebSocket,
-Redis e rilascia le risorse entro 10 secondi.
+Atteso: la candela in formazione, aggiornata a ogni tick WS. Il campo `timestamp` è l'inizio del timeframe corrente. `is_closed` è `0`.
 
-## Troubleshooting
+Se l'hash è vuoto ma lo stream si popola, il WS potrebbe non ricevere tick in questo momento (mercato fermo). Normale.
 
-### `Redis connection refused`
+### 5.4 Numero di candele
 
-Il container Redis non è ancora pronto. Aspetta 5-10 secondi e riprova.
-Verifica con `docker compose ps`.
-
-### `Bitget API error 40001` o simile
-
-Credenziali errate o mancanti. Verifica `.env` e che le API key siano attive.
-Se stai usando la demo, controlla che `BITGET_DEMO=true` sia impostato.
-
-### `WebSocket disconnected` ripetuto
-
-Se il WS si riconnette continuamente, controlla:
-- Connessione internet funzionante
-- IP non bloccato da Bitget (limite 300 connessioni/5min)
-- Nessun firewall che blocca `wss://`
-
-Il client applica backoff esponenziale con jitter: riconnessioni ravvicinate
-sono normali all'inizio, poi si stabilizzano.
-
-### Il worker parte ma non salva candele
-
-Verifica che il simbolo esista su Bitget e che il timeframe sia supportato.
-Controlla i log a livello DEBUG impostando `LOG_LEVEL=DEBUG` in `.env`.
-
-### Gap nel flusso live
-
-Se vedi `Gap temporale rilevato!` nei log, il worker sta colmando automaticamente
-il buco tramite REST. È normale dopo una disconnessione prolungata.
-
-## Prossimi passi
-
-- Leggi [Architecture Overview](../architecture/overview.md) per capire come
-  i componenti si parlano.
-- Consulta [Ingestion Flow](../guides/ingestion.md) per i dettagli su warm-up,
-  gap filling e riconciliazione.
-- Se vuoi contribuire, leggi la [Roadmap](../roadmap.md) per le attività aperte.
-- Per decisioni architetturali, consulta gli
-  [ADR](../architecture/decisions/).
-
-## Dove chiedere aiuto
-
-- **Bug e feature**: apri una issue sul repository.
-- **Domande architetturali**: controlla prima gli ADR e `notes.md`.
-- **Documentazione Bitget**: [docs ufficiali](https://www.bitget.com/api-doc/common/intro).
+```bash
+docker exec -it pipster_redis redis-cli -n 0 \
+    XLEN stream:market:spot:BTCUSDT:1m
 ```
+
+Con `MAXLEN 1000 approximate`, il valore oscilla intorno a 1000. Se cresce illimitato, `stream_maxlen` non è impostato correttamente.
+
+## 6. Troubleshooting
+
+### `RATE_LIMIT_EXPECTED_WORKERS non impostata`
+
+Il `.env` non contiene la variabile. Aggiungi `RATE_LIMIT_EXPECTED_WORKERS=1`.
+Vedi `core/rate-limiting.md` §4.
+
+### `inst_type 'XYZ' non supportato`
+
+`INST_TYPE` ha un valore fuori dall'elenco ammesso. Il messaggio di errore elenca i valori validi. Modifica il `.env`.
+
+### `timeframe '7m' non mappato per V3`
+
+Analogamente per `TIMEFRAME`. Bitget V3 non supporta 7m. I valori ammessi sono nella sezione §3.2.
+
+### Warm-up fallito, "degraded mode"
+
+Il worker parte ma senza storico. Cause comuni:
+
+- **REST down**: `docker logs` mostra `ConnectionError` o timeout.
+- **Simbolo inesistente**: `SYMBOL=BTCUSDTX` (typo). Bitget risponde `40034` (symbol not exist). Verifica il simbolo su Bitget.
+- **`INST_TYPE` sbagliato**: `BTCUSDT` esiste sia su SPOT che USDT-FUTURES, ma se chiedi `COIN-FUTURES` per un simbolo che non esiste in quella categoria, Bitget risponde `40034`.
+
+### WS connesso ma nessun messaggio
+
+Il canale è `kline` per `INST_TYPE` e `SYMBOL` configurati. Se il simbolo è inattivo o il timeframe è molto lungo (1d), i tick possono arrivare raramente. Normale per coppie a bassa liquidità.
+
+Se il mercato è attivo e non arriva nulla, verifica il log della subscribe:
+
+```
+Sottoscrizione WS kline: spot / BTCUSDT / 1m
+```
+
+Se `inst_type` o `interval` sono sbagliati, la subscribe fallisce lato server. Controlla che corrispondano a quanto Bitget si aspetta.
+
+### Watchdog: "WebSocket disconnesso"
+
+Dopo 3 check consecutivi (90s) di `is_connected == False`, il watchdog solleva `RuntimeError` e il container si riavvia. Cause:
+
+- **Rete instabile**: `_reconnect_loop` non riesce a riconnettersi.
+- **IP bannato da Bitget**: troppe connessioni in poco tempo (limite 300 connessioni/IP/5min). Verifica i log di Bitget.
+- **Bug nel `_reconnect_loop`**: raro, ma possibile. Il riavvio del container è la mitigazione.
+
+### `Duplicato/Out of order bloccato` a DEBUG
+
+Normale. Accade dopo un restart del worker (gap fill ridondante) o quando una candela live viene ripushata dal server. Ignorabile.
+
+### Il container si riavvia continuamente
+
+`restart: unless-stopped` fa riavviare il container a ogni exit code diverso da 0. Controlla:
+
+```bash
+docker logs pipster_ingestion --tail 50
+```
+
+Le ultime righe dicono perché il processo è uscito. Errori comuni: `.env` incompleto, credenziali invalide (se `BITGET_DEMO=true` con chiavi di produzione, o viceversa), Redis non raggiungibile.
+
+### Il devcontainer non parte
+
+Il `devcontainer.json` monta `.vscode-server` da una directory host per evitare re-download del server ad ogni `docker compose down`. Se la directory non esiste o ha permessi errati:
+
+```bash
+mkdir -p .vscode-server
+sudo chown -R $UID:$GID .vscode-server
+```
+
+Verifica `.gitignore` contenga `.vscode-server/` (non deve essere committata).
+
+## 7. Test
+
+### 7.1 Unit test
+
+```bash
+python -m unittest discover -s tests/unit -v
+```
+
+Non richiedono Redis né rete. Mock delle dipendenze esterne.
+
+### 7.2 Integration test
+
+```bash
+python -m unittest discover -s tests/integration -v
+```
+
+Richiedono Redis su `REDIS_HOST:REDIS_PORT` (default `localhost:6379`), db 15
+isolato. `flushdb` all'inizio e alla fine di ogni test. **Non** toccano il db 0
+(dati di produzione).
+
+### 7.3 Contract test (opt-in)
+
+Verificano il formato delle risposte contro endpoint reali. Skippati di default:
+
+```bash
+BITGET_CONTRACT_TEST=1 python -m unittest discover -s tests/contract -v
+```
+
+Non girano in CI: dipendono dalla rete esterna. Eseguirli manualmente dopo modifiche ai client, o periodicamente per rilevare cambi di formato da parte di Bitget.
+
+### 7.4 Test con debugger
+
+Apri il file, seleziona in `launch.json`:
+
+- **Debug current test file**: esegue il file unittest con breakpoint.
+- **Contract test (current file)**: aggiunge `BITGET_CONTRACT_TEST=1`.
+
+## 8. Prossimi passi
+
+- **Architettura**: `docs/architecture/overview.md`
+- **Ingestion engine**: `ingestion.md`
+- **Layer trasporto**: `core/transport.md`
+- **Rate limiting**: `core/rate-limiting.md`
+- **Client Bitget**: `exchanges/bitget/bitget-rest.md`,
+  `exchanges/bitget/bitget-ws.md`
+- **ADR**: `docs/architecture/decisions/`
+- **Roadmap**: `docs/roadmap.md`
+
+## 9. Riferimenti
+
+- Docker Compose: [profiles](https://docs.docker.com/compose/profiles/),
+  [stop_grace_period](https://docs.docker.com/compose/compose-file/05-services/#stop_grace_period)
+- Bitget API: [Quick Start](https://www.bitget.com/api-doc/common/intro),
+  [WebSocket](https://www.bitget.com/api-doc/common/websocket-intro)
+- Python asyncio: [loop.add_signal_handler](https://docs.python.org/3/library/asyncio-eventloop.html#asyncio.loop.add_signal_handler)
 
 ---
 
-## Note su questo getting-started
+## Note sulla guida
 
-**Cosa ho messo dentro**:
-- **Prerequisiti verificabili** con comandi copia-incolla.
-- **Percorso lineare** in 6 passi: clone → config → avvia Redis → avvia bot → verifica → stop.
-- **Verifica concreta**: comandi `redis-cli` che mostrano se il worker sta funzionando davvero.
-- **Troubleshooting dei casi più comuni** che emergono nei primi test (Redis, credenziali, WS, gap).
-- **Link a documenti correlati** per chi vuole approfondire.
+**Struttura "agnostica + sezione exchange"**: §1-2 (§Prerequisiti, §Clonare), §4 (§Avvio), §5 (§Verifica), §6 (§Troubleshooting) sono **identici** per qualunque exchange. §3 ha sottosezioni per exchange (3.1 comune, 3.2 Bitget). Quando aggiungerai Bybit, inserisci §3.3 e §4.2 diventa "Avvio Bitget / Avvio Bybit" (comandi diversi per `-m exchanges.bitget.main` vs `-m exchanges.bybit.main`).
 
-**Cosa NON ho messo dentro** (e perché):
-- **Configurazione avanzata**: quella va in `docs/reference/configuration.md`.
-- **Spiegazione dell'architettura**: quella va in `docs/architecture/overview.md`.
-- **Dettagli su rate limiting e backpressure**: vanno in `docs/guides/ingestion.md`.
-- **Multi-simbolo, cold layer, monitoring**: non ancora implementati, non hanno senso qui.
+**Dove vengono le "inferenze dal codice"**: §3.2 (valori ammessi per `INST_TYPE` e `TIMEFRAME`) rimanda esplicitamente a `exchanges/bitget/ingestion.py` (`_INTERVAL_V3`, `_INST_TYPE_V3`). Se domani Bitget aggiunge un timeframe, la guida non va toccata — la fonte di verità è il codice, e la guida rimanda lì. Stesso pattern per `BITGET_MAX_CANDLES` (rimanda a `BitgetRestClient.__init__`).
 
-**Quando aggiornarlo**:
-- Quando cambia un comando (es. `docker compose` → `docker compose up`).
-- Quando si aggiungono nuove variabili `.env` obbligatorie.
-- Quando il flusso di avvio cambia (es. aggiunta di un servizio Prometheus).
-- **Non** aggiungere sezioni "in previsione": se una feature non esiste, non va nel getting-started.
+**Troubleshooting come tabella di sintomi → causa → fix**: ogni voce è un errore reale che abbiamo visto o possiamo prevedere dai test/contract. Se in futuro ne emergono altri, si aggiungono qui.
 
-**Lunghezza**: ~120 righe, il giusto per essere consultabile in 5 minuti senza scroll infinito. Se supera le 200 righe, va spezzato in `getting-started.md` (basics) + `advanced-setup.md` (configurazioni particolari).
+```
 
-Quando vuoi procedere con `docs/guides/ingestion.md` (che è il naturale secondo passo dopo il getting-started), dimmelo e lo scriviamo insieme.
+```
