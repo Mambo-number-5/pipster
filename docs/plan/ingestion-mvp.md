@@ -174,10 +174,10 @@ Subito per README e ADR già maturi; il resto si aggiorna a fine Fase A. 2-3 ore
 ### A13. Atomicità dei fallback locali e dei manager
 
 **Motivazione e scopo:**
-RateLimitManager (sliding window) e TokenBucketManager (token bucket, dopo la riscrittura atomica) sono atomici tra bucket in modalità normale: consumano su tutti o su nessuno. Ma i rispettivi fallback locali — _LocalManagerFallback e _LocalTokenBucketManagerFallback — acquisiscono in sequenza o in parallelo senza dry-run/commit. In caso di fallimento parziale (bucket A ha capacità, bucket B no), A viene consumato senza che B lo sia. Il comportamento in degraded mode è quindi semanticamente diverso da quello normale: non "una versione ridotta", ma un contratto diverso. ADR-0004 accettava questo come compromesso pragmatico, ma dopo la riscrittura atomica del primary il gap va chiuso per coerenza. Inoltre, RateLimitManager.acquire non ha il check requested > limit, che causerebbe un loop infinito silenzioso in caso di richiesta eccessiva.
+RateLimitManager (sliding window) e TokenBucketManager (token bucket, dopo la riscrittura atomica) sono atomici tra bucket in modalità normale: consumano su tutti o su nessuno. Ma i rispettivi fallback locali — \_LocalManagerFallback e \_LocalTokenBucketManagerFallback — acquisiscono in sequenza o in parallelo senza dry-run/commit. In caso di fallimento parziale (bucket A ha capacità, bucket B no), A viene consumato senza che B lo sia. Il comportamento in degraded mode è quindi semanticamente diverso da quello normale: non "una versione ridotta", ma un contratto diverso. ADR-0004 accettava questo come compromesso pragmatico, ma dopo la riscrittura atomica del primary il gap va chiuso per coerenza.
 
 **Come implementarla:**
-(1) Validazione argomenti in testa a RateLimitManager.acquire e TokenBucketManager.acquire: KeyError per bucket non registrato, ValueError per requested > limit/capacity, con costruzione liste in singolo passaggio. (2) Riscrivere _LocalManagerFallback.acquire con pattern dry-run/commit: primo loop per verificare la disponibilità di tutti i bucket locali, secondo per consumare; in caso di insufficienza, calcolo del max_wait e retry. (3) Stessa riscrittura per _LocalTokenBucketManagerFallback.acquire. (4) Aggiungere metodi di introspezione a LocalSlidingWindow e LocalTokenBucket per supportare il dry-run senza consumo (es. available_slots() e wait_if_insufficient(n)). (5) ADR-0006 "Atomicità dei fallback rate limiter", con aggiornamento dello stato di ADR-0004 e ADR-0005 a Integrato da ADR-0006. (6) Test aggiornati in tests/unit/test_rate_limiter.py.
+(1) Validazione argomenti in testa a RateLimitManager.acquire e TokenBucketManager.acquire: KeyError per bucket non registrato, ValueError per requested > limit/capacity, con costruzione liste in singolo passaggio. (2) Riscrivere \_LocalManagerFallback.acquire con pattern dry-run/commit: primo loop per verificare la disponibilità di tutti i bucket locali, secondo per consumare; in caso di insufficienza, calcolo del max_wait e retry. (3) Stessa riscrittura per \_LocalTokenBucketManagerFallback.acquire. (4) Aggiungere metodi di introspezione a LocalSlidingWindow e LocalTokenBucket per supportare il dry-run senza consumo (es. available_slots() e wait_if_insufficient(n)). (5) ADR-0006 "Atomicità dei fallback rate limiter", con aggiornamento dello stato di ADR-0004 e ADR-0005 a Integrato da ADR-0006. (6) Test aggiornati in tests/unit/test_rate_limiter.py.
 
 **Quando:**
 Dopo A3 e A4, quando il worker userà davvero le factory e i bucket saranno noti. Non blocca A5. 4-6 ore.
@@ -194,6 +194,71 @@ Dopo A3 e A4, quando il worker userà davvero le factory e i bucket saranno noti
 con un check manuale che solleva `HttpStatusError` per 5xx (retriable) e per 4xx non gestiti. Aggiornare `_compute_delay` per leggere `.delay` da qualsiasi eccezione che lo esponga, invece di `isinstance(RetryableWithDelay)`. Test.
 
 **Quando:** dopo A13, prima di A3. 2-3 ore.
+
+---
+
+### A15. Worker per liquidations
+
+**Motivazione**: le strategie useranno il canale `liquidation` (globale, no symbol).
+Il payload è diverso dalle candele, senza timeframe né warm-up. Serve un worker
+dedicato.
+
+**Come**:
+
+- `Liquidation` DTO in `core/models.py`
+- `BaseLiquidationWorker` (o `BaseStreamWorker` generalizzato) in `core/`
+- `BitgetLiquidationWorker` in `exchanges/bitget/`
+- Stream `stream:liquidations:bitget`
+- Contract test WS già scritto (verifica il formato del payload)
+
+**Quando**: dopo A3+A4.2+A5 (ingestion candele funzionante in produzione demo).
+4-6 ore.
+
+**Nota architetturale**: valutare se `BaseIngestionWorker` e
+`BaseLiquidationWorker` condividono `push_to_redis` via mixin, o se
+`BaseIngestionWorker` va generalizzato in `BaseStreamWorker`. ADR dedicato
+quando si affronta.
+
+**Quando:** dopo A5, prima di A7. 6-8 ore.
+
+---
+
+### A16. WS: gestione subscribe rifiutate e confermate
+
+**Motivazione e scopo:**  
+`BitgetWsClient` oggi logga a WARNING gli errori di subscribe (`event: error`, codice 30001) ma non li correla alla subscribe specifica, e non distingue tra degrado parziale e guasto totale. In scenario singolo-simbolo (oggi), una subscribe rifiutata significa worker inutile (nessun dato arriverà mai), ma il processo resta "up" e il watchdog del socket non scatta. In scenario multi-simbolo (C2), lo stesso comportamento è desiderabile per 1 simbolo su 10 ma catastrofico se tutti falliscono (worker "zombie"). L'osservazione è emersa in A5 con `SYMBOL=BTC/USDT` (subscribe rifiutata per formato errato, worker apparentemente sano). Serve una gestione a severità variabile, non un crash universale.
+
+**Come implementarla:**  
+(1) `BitgetWsClient` mantiene `self._pending: set[SubscribeReq]` e `self._confirmed: set[SubscribeReq]`. `_send_payload` di subscribe aggiunge a `_pending`; `_handle_raw_message` su `event: subscribe` sposta l'`arg` da `_pending` a `_confirmed`; su `event: error` con `arg` rimuove da `_pending` e logga ERROR con `symbol`/`topic` specifici.
+(2) Se `_pending` si svuota con `_confirmed` vuoto e almeno una subscribe è stata inviata → `RuntimeError`
+(tutte rifiutate).
+(3) `_subscribe_watchdog` (task in `start()`): dopo 15s dal primo `start()`, se `_confirmed` è vuoto → `RuntimeError` (server non risponde alle subscribe).
+(4) Test unit: subscribe confermata (no crash), tutte rifiutate (crash), parzialmente rifiutate con almeno una confermata (no crash, log ERROR per simbolo), watchdog subscribe (crash se nessuna conferma).
+(5) Guida `bitget-ws.md` §"Gestione errori subscribe": tabella codice → azione → severità.
+
+**Quando:**  
+Dopo A5 chiuso. Prima di A16 (liquidations). 3-4 ore (più complesso della versione originale: 3 scenari invece di 1).
+
+---
+
+### A18. Batch push via Redis pipeline per warm-up e gap-fill
+
+**Motivazione e scopo:**  
+`_fetch_and_push` esegue `await push_to_redis(kline)` in un loop per ogni candela della pagina REST. Con `limit=1000`, sono 1000 round-trip Redis sequenziali.
+Ognuno costa ~1ms di latenza di rete (o IPC se Redis è locale), per un totale di ~1s sprecato per pagina. Il warm-up iniziale (1000 candele) impiega così ~1s di solo overhead di round-trip, che diventa ~5-10s su un gap fill di 5000+ candele dopo un restart prolungato.
+La coda con timeout è un'opzione considerata ma scartata: il live produce 1 candela/secondo, non c'è nulla da batchare, e introdurrebbe consistenza eventuale senza beneficio. `redis.pipeline` raggruppa N XADD in un round-trip, con lo stesso beneficio e zero complessità.
+
+**Come implementarla:**  
+(1) Aggiungere `BaseIngestionWorker.push_batch_to_redis(candles: list[Candle]) -> int` che usa `async with self.redis.pipeline(transaction=False) as pipe`. Per ogni candela accoda `pipe.xadd(...)` con gli stessi parametri di `push_to_redis`. Esegue `pipe.execute()`, conta i successi.
+(2) `_fetch_and_push` chiama `push_batch_to_redis(data_filtered)` dopo il filtraggio (to_ts, since, is_closed).
+(3) Gestione ID duplicati: con `transaction=False`, una XADD fallita non blocca le altre ma solleva. Opzione A: catturare singolarmente (iterando i risultati dopo `execute()`). Opzione B: assumere che i duplicati siano rari e catturare
+l'eccezione globale, perdendo le N-1 candele successive. Consiglio A: più robusto, ~5 righe extra.
+(4) Aggiornare `last_saved_timestamp` una volta sola a fine batch (non per candela).
+(5) Test: 100 candele → 1 round-trip (mock `redis.pipeline`), verifica che tutte finiscano in stream, verifica conteggio duplicati.
+(6) Benchmark manuale prima/dopo: 1000 candele warm-up, log del tempo totale.
+
+**Quando:**  
+Dopo A17. Non blocca A5 (i 1000 warm-up attuali impiegano ~1-2s, accettabile per il demo). Diventa utile quando il gap fill è grosso (restart dopo ore di downtime) o in multi-simbolo (C2). 2-3 ore.
 
 ---
 

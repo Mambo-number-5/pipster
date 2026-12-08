@@ -6,10 +6,11 @@
 > Ragionamento di supporto ed evoluzione prevista: §Note di evoluzione (sotto).
 
 ## Fase A — MVP Ingestion (in corso)
+
 - [x] Client WS asincrono (routing, throttle, unsubscribe, login)
-- [ ] Client REST asincrono (in corso)
+- [x] Client REST asincrono
 - [x] Rate limiter distribuito (ADR-0002, ADR-0004, ADR-0005)
-- [ ] Hardening rate limiter (fallback atomici, A13)
+- [x] Hardening rate limiter (fallback atomici, A13)
 - [ ] Worker asincrono con dependency injection
 - [ ] Debug end-to-end
 - [ ] Graceful shutdown (SIGTERM/SIGINT)
@@ -19,14 +20,17 @@
 - [x] Test unitari e di integrazione (continuo — tutti i moduli)
 - [x] ADR e README aggiornati
 - [x] Contract test WS kline (D6 avviato)
-- [ ] `HttpStatusError` nel transport (body accessibile al chiamante)
+- [x] `HttpStatusError` nel transport (body accessibile al chiamante)
+- [ ] Worker per liquidazioni
 
 ## Fase B — MVP in produzione
+
 - [ ] Deploy su ambiente demo Bitget
 - [ ] Test 7 giorni su BTCUSDT spot
 - [ ] Correzione bug emersi
 
 ## Fase C — Scalabilità e osservabilità
+
 - [ ] Backpressure (coda bounded)
 - [ ] Multi-simbolo sullo stesso worker
 - [ ] Consumer group Redis
@@ -37,6 +41,7 @@
 - [ ] Test di carico
 
 ## Fase D — Cold layer e produzione avanzata
+
 - [ ] Cold layer (Parquet/S3/MinIO)
 - [ ] CI/CD
 - [ ] Secret management
@@ -46,15 +51,15 @@
 - [ ] Documentazione MkDocs/Sphinx
 - [ ] Contract testing con Bitget demo (in corso: WS kline ✅, REST, altri topic)
 
-
-
 ## Dopo l'ingestion
+
 - Risk Manager
 - Order Executor
 - Backtesting
 - Monitoring avanzato
 
 ## Opzionali (post-MVP)
+
 - Multi-exchange (Bybit, Binance)
 - SBE
 - Canali liquidazione futures
@@ -67,11 +72,11 @@
 
 **Pattern di scoperta worker** (contesto: ADR-0004)
 
-| Fase | Pattern | Fonte di verità |
-|------|---------|-----------------|
-| A/B  | Config obbligatoria (`RATE_LIMIT_EXPECTED_WORKERS`) | `.env` |
+| Fase | Pattern                                                | Fonte di verità         |
+| ---- | ------------------------------------------------------ | ----------------------- |
+| A/B  | Config obbligatoria (`RATE_LIMIT_EXPECTED_WORKERS`)    | `.env`                  |
 | C    | Lease-based (worker pubblicano lease con TTL su Redis) | Redis + fallback config |
-| D+   | Service discovery (K8s API), se adottato | K8s + fallback lease |
+| D+   | Service discovery (K8s API), se adottato               | K8s + fallback lease    |
 
 **Safety factor del fallback locale** (contesto: ADR-0004)
 
