@@ -165,6 +165,16 @@ class TestAsyncWsClientMessages(unittest.IsolatedAsyncioTestCase):
             await client.stop()
         # Se arriviamo qui senza eccezioni propagate, ok
     
+    async def test_fatal_worker_error_propagates(self):
+        from core.exceptions import FatalWorkerError
+        client = AsyncWsClient("wss://fake", ping_interval=0, silence_timeout=0)
+
+        async def fatal():
+            raise FatalWorkerError("boom")
+
+        with self.assertRaises(FatalWorkerError):
+            await client._invoke_callback(fatal)
+    
     async def test_on_connect_can_receive_messages(self):
         """
         Verifica che durante on_connect il listen loop sia già attivo:
