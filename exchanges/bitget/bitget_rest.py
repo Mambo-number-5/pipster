@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import time
 from urllib.parse import urlencode
 from typing import Any, Callable, Awaitable, Dict, Optional
@@ -12,7 +13,7 @@ import redis.asyncio as redis
 
 from core.exceptions import NonRetriableHttpError, RetryableWithDelay
 from core.http_client import AsyncHttpClient, RateLimitError
-from core.rate_limiter import RateLimitManager
+from core.rate_limiter import SlidingWindowManager, ResilientRateLimiter
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +90,8 @@ class BitgetRetryableError(RetryableWithDelay):
 # Inizializzazione rate limiter
 # ---------------------------------------------------------------------------
 
-def init_rate_limiters(redis_client: redis.Redis) -> RateLimitManager:
-    """Costruisce e configura il RateLimitManager distribuito per l'exchange Bitget.
+def init_rate_limiters(redis_client: redis.Redis) -> SlidingWindowManager:
+    """Costruisce e configura il SlidingWindowManager distribuito per l'exchange Bitget.
 
     Registra il bucket globale per IP (limite di 6000 req/min) e un bucket
     dedicato per ciascun endpoint di mercato tracciato (20 req/s).
@@ -99,9 +100,9 @@ def init_rate_limiters(redis_client: redis.Redis) -> RateLimitManager:
         redis_client: Istanza connessa del client Redis asincrono.
 
     Returns:
-        RateLimitManager: Gestore dei rate limit configurato per Bitget.
+        SlidingWindowManager: Gestore dei rate limit configurato per Bitget.
     """
-    limiter = RateLimitManager(redis_client, exchange="bitget")
+    limiter = SlidingWindowManager(redis_client, exchange="bitget")
     limiter.add_limiter("public_ip", limit=6000, window_ms=60_000)
     for bucket_name, limit in _ENDPOINT_BUCKETS.values():
         limiter.add_limiter(bucket_name, limit=limit, window_ms=1_000)
@@ -201,7 +202,7 @@ class BitgetRestClient:
         secret_key: str = "",
         passphrase: str = "",
         demo: bool = False,
-        rate_limiter: RateLimitManager | None = None,):
+        rate_limiter: Optional[ResilientRateLimiter] = None,):
         """Inizializza il client REST Bitget.
 
         Args:
@@ -218,6 +219,14 @@ class BitgetRestClient:
         self.http = AsyncHttpClient()
         self._rate_limiter = rate_limiter
         self._clock = _BitgetClockSync()
+
+        raw_max = int(os.getenv("BITGET_MAX_CANDLES", "1000"))
+        if raw_max > 1000:
+            logger.warning("BITGET_MAX_CANDLES=%d supera il limite Bitget V3 (1000). Clamp a 1000.", raw_max,)
+            raw_max = 1000
+        self.max_candles_per_request = max(1, raw_max)
+
+
 
     async def close(self) -> None:
         """Chiude la sessione HTTP sottostante e rilascia le risorse di rete."""

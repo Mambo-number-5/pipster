@@ -58,63 +58,36 @@ non un caso da gestire silenziosamente.
 
 ## Alternative considerate
 
-1. **Mantenere fallback non atomico (status quo, ADR-0004).** Pro: codice più
-   semplice, meno test. Contro: semantica diversa tra normale e degraded;
-   un consumatore che si aspetta "o tutto o niente" può avere stati
-   inconsistenti. Scartata: dopo la riscrittura atomica del primary, il gap
-   è inaccettabile.
+1. **Mantenere fallback non atomico (status quo, ADR-0004).** Pro: codice più semplice, meno test. Contro: semantica diversa tra normale e degraded; un consumatore che si aspetta "o tutto o niente" può avere stati inconsistenti. Scartata: dopo la riscrittura atomica del primary, il gap è inaccettabile.
 
-2. **Lock globale su tutti i bucket locali durante l'acquisizione.** Pro:
-   atomico per costruzione. Contro: serializza tutte le acquisizioni anche
-   quando non c'è contesa; il lock globale diventa un collo di bottiglia in
-   caso di molti bucket. Scartata: il pattern dry-run/commit è più scalabile
-   (lock per bucket, non globale).
+2. **Lock globale su tutti i bucket locali durante l'acquisizione.** Pro: atomico per costruzione. Contro: serializza tutte le acquisizioni anche quando non c'è contesa; il lock globale diventa un collo di bottiglia in caso di molti bucket. Scartata: il pattern dry-run/commit è più scalabile (lock per bucket, non globale).
 
-3. **Fallback locale con semantica "best effort" e log di warning su
-   fallimento parziale.** Pro: nessun cambio di API locale. Contro: il
-   chiamante non ha modo di distinguere un'acquisizione completa da una
-   parziale; il warning può passare inosservato in produzione. Scartata:
-   maschera il problema invece di risolverlo.
+3. **Fallback locale con semantica "best effort" e log di warning su fallimento parziale.** Pro: nessun cambio di API locale. Contro: il chiamante non ha modo di distinguere un'acquisizione completa da una parziale; il warning può passare inosservato in produzione. Scartata: maschera il problema invece di risolverlo.
 
-4. **Fallback atomico solo per `TokenBucketManager`, non per
-   `RateLimitManager`.** Pro: metà del lavoro. Contro: lascia un'asimmetria
-   interna al rate limiter (un manager atomico, uno no). Scartata: la
-   coerenza richiede entrambi.
+4. **Fallback atomico solo per `TokenBucketManager`, non per `RateLimitManager`.** Pro: metà del lavoro. Contro: lascia un'asimmetria interna al rate limiter (un manager atomico, uno no). Scartata: la coerenza richiede entrambi.
 
 ## Conseguenze
 
 **Positive**
 
-- Il contratto del rate limiter è uniforme: `acquire` è atomico sia in
-  modalità normale sia in degraded.
-- Il `ResilientRateLimiter` può wrappare qualsiasi primary senza che il
-  consumatore debba sapere quale modalità è attiva.
-- `build_resilient_manager` e `build_resilient_token_bucket_manager`
-  producono fallback con la stessa semantica del primary.
+- Il contratto del rate limiter è uniforme: `acquire` è atomico sia in modalità normale sia in degraded.
+- Il `ResilientRateLimiter` può wrappare qualsiasi primary senza che il consumatore debba sapere quale modalità è attiva.
+- `build_resilient_manager` e `build_resilient_token_bucket_manager` producono fallback con la stessa semantica del primary.
 
 **Negative**
 
-- I limiter locali (`LocalSlidingWindow`, `LocalTokenBucket`) crescono di
-  due metodi (`available`, `commit`) e di un test ciascuno.
-- `_LocalManagerFallback` e `_LocalTokenBucketManagerFallback` diventano
-  più complessi (~20 righe ciascuno invece di ~10).
-- Il pattern dry-run/commit ha un caso limite: se la capacità cambia tra
-  dry-run e commit (non dovrebbe, per il lock), si solleva `RuntimeError`.
+- I limiter locali (`LocalSlidingWindow`, `LocalTokenBucket`) crescono di due metodi (`available`, `commit`) e di un test ciascuno.
+- `_LocalManagerFallback` e `_LocalTokenBucketManagerFallback` diventano più complessi (~20 righe ciascuno invece di ~10).
+- Il pattern dry-run/commit ha un caso limite: se la capacità cambia tra dry-run e commit (non dovrebbe, per il lock), si solleva `RuntimeError`.
 
 **Neutre**
 
-- L'API pubblica di `RateLimitManager` e `TokenBucketManager` non cambia:
-  l'atomicità è interna al fallback.
-- Le factory `build_resilient_*` non cambiano firma: cambia solo
-  l'implementazione dei fallback che costruiscono.
-- `init_rate_limiters` (adapter Bitget) resta invariato: ritorna un
-  `RateLimitManager` puro. Il wrapping è responsabilità del worker (A3).
+- L'API pubblica di `RateLimitManager` e `TokenBucketManager` non cambia: l'atomicità è interna al fallback.
+- Le factory `build_resilient_*` non cambiano firma: cambia solo l'implementazione dei fallback che costruiscono.
+- `init_rate_limiters` (adapter Bitget) resta invariato: ritorna un `RateLimitManager` puro. Il wrapping è responsabilità del worker (A3).
 
 ## Riferimenti
 
-- Moduli: `core/rate_limiter.py` (`LocalSlidingWindow`, `LocalTokenBucket`,
-  `_LocalManagerFallback`, `_LocalTokenBucketManagerFallback`,
-  `build_resilient_*`)
+- Moduli: `core/rate_limiter.py` (`LocalSlidingWindow`, `LocalTokenBucket`, `_LocalManagerFallback`, `_LocalTokenBucketManagerFallback`, `build_resilient_*`)
 - Test: `tests/unit/core/test_rate_limiter.py`
-- ADR correlati: ADR-0002 (sliding window atomica), ADR-0004 (fallback locale),
-  ADR-0005 (composizione fallback)
+- ADR correlati: ADR-0002 (sliding window atomica), ADR-0004 (fallback locale), ADR-0005 (composizione fallback)
