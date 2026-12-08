@@ -1,4 +1,5 @@
 # tests/unit/exchanges/bitget/test_bitget_ws.py
+import asyncio
 import logging
 import json
 import unittest
@@ -6,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 from websockets.protocol import State
 
 from exchanges.bitget.bitget_ws import SubscribeReq, BitgetWsClient, WsEnvelope
+from core.exceptions import FatalWorkerError, WatchdogTriggeredError
 
 logger = logging.getLogger(__name__)
 
@@ -489,12 +491,139 @@ class TestBitgetWsClientInvokeCallback(unittest.IsolatedAsyncioTestCase):
         await client._invoke_callback(cb, "x", "y")
         self.assertEqual(captured, [("x", "y")])
 
-    async def test_exception_in_callback_does_not_propagate(self):
-        logger.info("[invoke] Eccezione in callback → loggata, non propagata")
-        client, send_mock  = _make_client()
+    async def test_non_fatal_exception_in_callback_is_logged(self):
+        """Eccezioni non-FatalWorkerError vengono loggate e non propagano."""
+        client, send_mock = _make_client()
+
         async def bad():
-            raise RuntimeError("boom")
+            raise ValueError("generic error")
+
+        # Non deve sollevare
+        await client._invoke_callback(bad)
+
+    async def test_fatal_error_in_callback_propagates(self):
+        """FatalWorkerError propaga (ADR-0012): è l'unica eccezione fatale."""
+        from core.exceptions import RedisUnavailableError
+
+        client, send_mock = _make_client()
+
+        async def fatal():
+            raise RedisUnavailableError("threshold exceeded")
+
+        with self.assertRaises(RedisUnavailableError):
+            await client._invoke_callback(fatal)
+
+    async def test_generic_runtime_error_does_not_propagate(self):
+        """RuntimeError generico (non FatalWorkerError) viene loggato, non propaga."""
+        client, send_mock = _make_client()
+
+        async def bad():
+            raise RuntimeError("generic fatal-looking but not fatal")
+
         await client._invoke_callback(bad)   # nessuna eccezione
+
+# =============================================================================
+# watchdog
+# =============================================================================
+
+class FakeTransport:
+    """Transport fake con is_connected mutabile e listen_task."""
+
+    def __init__(self, connected: bool = False) -> None:
+        self.is_connected = connected
+        self.url = "wss://fake"
+        self.started = False
+        self.stopped = False
+        self._listen_event = asyncio.Event()
+        self.listen_task: asyncio.Task = asyncio.create_task(self._forever())
+
+    async def _forever(self) -> None:
+        await self._listen_event.wait()
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+        self._listen_event.set()
+
+
+class TestBitgetWsClientWatchdog(unittest.IsolatedAsyncioTestCase):
+    """Verifica il watchdog del client WS (ADR-0010)."""
+
+    def _make_ws_client(
+        self, *, interval: float, max_failures: int, connected: bool = False,
+    ) -> tuple[BitgetWsClient, FakeTransport]:
+        client = BitgetWsClient(
+            watchdog_interval=interval,
+            watchdog_max_failures=max_failures,
+        )
+        transport = FakeTransport(connected=connected)
+        client._client = transport   # type: ignore[assignment]
+        return client, transport
+
+    async def test_watchdog_raises_after_threshold(self) -> None:
+        """Dopo N check con is_connected=False → WatchdogTriggeredError da start()."""
+        client, _ = self._make_ws_client(interval=0.02, max_failures=2)
+        with self.assertRaises(WatchdogTriggeredError) as ctx:
+            await asyncio.wait_for(client.start(), timeout=1.0)
+        self.assertIn("watchdog attivato", str(ctx.exception))
+        self.assertEqual(ctx.exception.component, "BitgetWsClient")
+        self.assertIsInstance(ctx.exception, FatalWorkerError)
+
+    async def test_watchdog_resets_on_reconnect(self) -> None:
+        """Un check riuscito azzera il contatore dei fallimenti."""
+        client, transport = self._make_ws_client(
+            interval=0.02, max_failures=3, connected=False,
+        )
+        start_task = asyncio.create_task(client.start())
+
+        # 1 fallimento, poi riconnessione, poi altri 2 fallimenti (sotto soglia)
+        await asyncio.sleep(0.025)          # 1° check: fail
+        transport.is_connected = True
+        await asyncio.sleep(0.025)          # 2° check: ok, contatore azzerato
+        transport.is_connected = False
+        await asyncio.sleep(0.05)           # 3°-4° check: 2 fail, sotto soglia=3
+        self.assertFalse(
+            start_task.done(),
+            "Watchdog ha crashato nonostante il reset dei fallimenti",
+        )
+
+        # Ora forziamo 3 fallimenti consecutivi: deve crashare
+        with self.assertRaises(WatchdogTriggeredError):
+            await asyncio.wait_for(start_task, timeout=1.0)
+
+    async def test_watchdog_does_not_raise_if_connected(self) -> None:
+        """Se il client è sempre connesso, start() non ritorna e non solleva."""
+        client, _ = self._make_ws_client(
+            interval=0.02, max_failures=2, connected=True,
+        )
+        start_task = asyncio.create_task(client.start())
+        await asyncio.sleep(0.2)
+        self.assertFalse(start_task.done(), "start() è ritornato con client connesso")
+        self.assertIsNotNone(client._watchdog_task)
+
+        # Cleanup
+        await client.stop()
+        await asyncio.wait_for(start_task, timeout=1.0)
+        self.assertFalse(client._running)
+
+    async def test_stop_cancels_watchdog(self) -> None:
+        """stop() cancella il watchdog e fa ritornare start()."""
+        client, transport = self._make_ws_client(
+            interval=0.02, max_failures=100, connected=True,
+        )
+        start_task = asyncio.create_task(client.start())
+        await asyncio.sleep(0.05)
+
+        await client.stop()
+        await asyncio.wait_for(start_task, timeout=1.0)
+
+        self.assertTrue(transport.stopped)
+        self.assertIsNotNone(client._watchdog_task)
+        if client._watchdog_task:
+            self.assertTrue(client._watchdog_task.done())
+        self.assertFalse(client._running)
 
 
 if __name__ == "__main__":

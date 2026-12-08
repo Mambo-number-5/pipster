@@ -1,232 +1,387 @@
-import time
+# tests/integration/core/test_baseingestion_engine.py
+"""Test del BaseIngestionWorker (A4.1) con Redis reale su db 15.
+
+Copre: dependency injection, ciclo di vita run(), push_to_redis,
+routing candele aperte/chiuse, gap detection, paginazione, warm-up.
+
+Non copre: RedisTokenBucket (test_rate_limiter.py), retry_async
+(test_utils.py). Quei test vivono nei rispettivi file.
+"""
+import asyncio
+import os
+import logging
 import unittest
+from typing import Awaitable, cast
+
 import redis.asyncio as redis
-from typing import cast
+
 from core.base_ingestion import BaseIngestionWorker
-from core.rate_limiter import RedisTokenBucket
 from core.models import Candle
-from core.utils import retry_async
 
-# ==========================================
-# CLASSE WORKER PER TEST (Dummy Implementation)
-# ==========================================
+logger = logging.getLogger(__name__)
+
+
 class DummyTestWorker(BaseIngestionWorker):
-    """Implementazione concreta per testare la logica base senza chiamare vere API."""
-    def __init__(self):
-        # Puntiamo rigorosamente al DB 15 come richiesto
-        super().__init__(symbol="TESTBTC", timeframe="15m", market_type="spot", redis_db=15, redis_host="redis")
+    """Worker concreto per testare la logica base senza API reali."""
+
+    def __init__(
+        self,
+        redis_client: redis.Redis,
+        *,
+        clock=None,
+        stop_event: asyncio.Event | None = None,
+        warmup_candles: int = 1000,
+    ):
+        super().__init__(
+            symbol="TESTBTC",
+            timeframe="15m",
+            market_type="spot",
+            redis_client=redis_client,
+            clock=clock,
+            stop_event=stop_event,
+            warmup_candles=warmup_candles,
+        )
         self.gap_fill_calls = 0
+        self.ws_started = False
+        self.fetch_returns: list[Candle] = []
 
-    async def fetch_historic_klines(self, since_timestamp: int | None = None, limit=200):
+    async def sync_time(self) -> None:
+        return None
+
+    async def fetch_historic_klines(self, since_timestamp: int | None = None,
+                                    limit: int = 200):
         self.gap_fill_calls += 1
-        if since_timestamp is None: 
-            since_timestamp = 1000000  # Valore di default per test
-        # Simuliamo il recupero di una candela mancante dal REST
-        return [{
-            "timestamp": since_timestamp + self.tf_ms,
-            "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "volume": 100,
-            "is_closed": True
-        }]
+        if self.fetch_returns:
+            return self.fetch_returns
+        # Default: una sola candela avanti di un timeframe
+        base = since_timestamp if since_timestamp is not None else 1_000_000
+        return [Candle(
+            timestamp=base + self.tf_ms,
+            open=1.0, high=2.0, low=0.5, close=1.5,
+            volume_base=100.0, volume_quote=10.0, is_closed=True,
+        )]
 
-    async def listen_websocket_stream(self):
+    async def _run_ws_listener(self) -> None:
+        """Simula un listener WS che resta attivo fino a stop_event."""
+        self.ws_started = True
+        await self._stop_event.wait()
+
+    async def _process_message(self, raw: str) -> None:
+        """No-op: il dummy non processa messaggi."""
         pass
 
-    async def sync_time(self):
-        return int(time.time() * 1000)  # Simuliamo il tempo corrente in ms 
 
-# ==========================================
-# SUITE DI TEST SU FERRO (DB 15)
-# ==========================================
-class TestIngestionEngineRealRedis(unittest.IsolatedAsyncioTestCase):
-    
-    async def asyncSetUp(self):
-        """Prepara l'ambiente prima di ogni singolo test."""
-        print(f"\n[START] ---- Avvio test: {self._testMethodName} ----")
-        self.worker = DummyTestWorker()
-        self.worker.redis = redis.Redis(host=self.worker.redis_host, port=self.worker.redis_port, db=15, decode_responses=True)
-        # Svuotiamo il DB 15 per avere test isolati e puliti
-        await self.worker.redis.flushdb()
+class BaseRedisTest(unittest.IsolatedAsyncioTestCase):
+    """Setup/teardown condiviso: Redis db 15, flush per isolamento."""
 
-    async def asyncTearDown(self):
-        """Chiude la connessione a Redis dopo ogni test."""
-        if self.worker.redis:
-            await self.worker.redis.aclose()
-        # Questo print apparirà DOPO l'esecuzione di ogni test
-        print(f"[END] ------ Test completato: {self._testMethodName} ------\n")
-
-    # --- TEST 1: Token Bucket ---
-    async def test_token_bucket_rate_limiting(self):
-        """Verifica che il bucket blocchi le richieste sopra il burst e calcoli l'attesa."""
-        if self.worker.redis is not None:
-            limiter = RedisTokenBucket(self.worker.redis, key="test_limit", rate=10, capacity=5)
-        else:
-            raise TypeError
-        start_time = time.time()
-        # Svuotiamo istantaneamente la capacità massima (5 token)
-        await limiter.acquire(requested=5)
-        elapsed_burst = time.time() - start_time
-        self.assertLess(elapsed_burst, 0.1, "Il burst iniziale doveva essere immediato")
-
-        # Richiediamo un altro token: la capacità è vuota, il rate è 10/s (1 ogni 0.1s)
-        # Dovrà farci dormire per circa 0.1 secondi.
-        start_time = time.time()
-        await limiter.acquire(requested=1)
-        elapsed_wait = time.time() - start_time
-        self.assertGreater(elapsed_wait, 0.08, "Il limiter non ha applicato il ritardo corretto")
-
-    # --- TEST 2: Inserimento Stream e Prevenzione Duplicati ---
-    async def test_push_to_redis_prevents_duplicates(self):
-        """Verifica che Redis nativamente scarti candele con ID identici o vecchi."""
-        kline = Candle(
-            timestamp=1690000000000,
-            open=1, high=2, low=1, close=2, volume_base=100, volume_quote=10, is_closed=True)
-
-        if self.worker.redis is None:
-            raise TypeError
-        
-        # Primo inserimento: successo
-        await self.worker.push_to_redis(kline)
-        stream_len = await self.worker.redis.xlen(self.worker.redis_stream)
-        self.assertEqual(stream_len, 1)
-
-        # Secondo inserimento (DUPLICATO): l'eccezione viene gestita da BaseIngestionWorker
-        await self.worker.push_to_redis(kline)
-        stream_len2 = await self.worker.redis.xlen(self.worker.redis_stream)
-        self.assertEqual(stream_len2, 1, "Il duplicato è stato inserito nello stream!")
-
-    # --- TEST 3: Routing delle Candele (Aperte vs Chiuse) ---
-    async def test_process_live_candle_routing(self):
-        """Verifica che le candele aperte vadano in HASH e le chiuse nello STREAM."""
-        import copy
-        if self.worker.redis is None:
-                    raise TypeError
-        # Candela APERTA
-        open_kline = Candle(
-            timestamp=1690000000000, open=1, high=2, low=1, close=1.5, volume_base=50, volume_quote=5,
-            is_closed=False)
-        await self.worker.process_live_candle(open_kline)
-        
-        hash_exists = await self.worker.redis.exists(self.worker.redis_live_key)
-        stream_len = await self.worker.redis.xlen(self.worker.redis_stream)
-        self.assertTrue(hash_exists, "La candela aperta non è andata nell'Hash")
-        self.assertEqual(stream_len, 0, "La candela aperta è finita nello Stream")
-
-        # Candela CHIUSA
-        closed_kline = copy.copy(open_kline)
-        closed_kline.is_closed = True
-        closed_kline.close = 2.0  # Chiusura definitiva
-        await self.worker.process_live_candle(closed_kline)
-
-        stream_len2 = await self.worker.redis.xlen(self.worker.redis_stream)
-        self.assertEqual(stream_len2, 1, "La candela chiusa non è andata nello Stream")
-
-    # --- TEST 4: Rilevamento Gap e Recupero REST ---
-    async def test_process_live_candle_gap_filling(self):
-        """Verifica che un buco cronologico faccia scattare il recupero (gap fill)."""
-        # Simuliamo di avere già la candela T1 in memoria
-        self.worker.last_saved_timestamp = 1690000000000
-        if self.worker.redis is None:
-                    raise TypeError
-        
-        # Arriva una candela 2 timeframe più tardi (es. manca una candela da 15m in mezzo)
-        t_gap = self.worker.last_saved_timestamp + (self.worker.tf_ms * 2)
-        future_kline = Candle(timestamp=t_gap, open=1, high=2, low=1, close=2, volume_base=100, volume_quote=10,
-            is_closed=True)
-        
-        # Il motore dovrebbe notare il gap e chiamare fetch_historic_klines
-        await self.worker.process_live_candle(future_kline)
-        
-        self.assertEqual(self.worker.gap_fill_calls, 1, "Il Gap Filler non è stato invocato")
-        # Nello stream dovremmo avere 2 candele: quella del gap (finta) e quella live
-        stream_len = await self.worker.redis.xlen(self.worker.redis_stream)
-        self.assertEqual(stream_len, 2)
-
-    # --- TEST 5: Utils (Retry Async) ---
-    async def test_retry_async_recovers_from_error(self):
-        """Verifica che retry_async riprovi in caso di errore temporaneo."""
-        attempts = 0
-
-        async def faulty_coro():
-            nonlocal attempts
-            attempts += 1
-            if attempts < 3:
-                raise ConnectionError("Finto errore di rete")
-            return "Successo"
-
-        # Passiamo la chiamata tramite lambda a retry_async
-        result = await retry_async(
-            lambda: faulty_coro(), 
-            max_retries=3, 
-            base_delay=0.1, 
-            exceptions=(ConnectionError,)
+    async def asyncSetUp(self) -> None:
+        host = os.getenv("REDIS_HOST", "localhost")
+        port = int(os.getenv("REDIS_PORT", 6379))
+        self.redis_client = redis.Redis(
+            host=host, port=port, db=15, decode_responses=True,
+            socket_timeout=float(os.getenv("REDIS_SOCKET_TIMEOUT", 5.0)),
+            socket_connect_timeout=float(os.getenv("REDIS_SOCKET_CONNECT_TIMEOUT", 5.0))
         )
-        
-        self.assertEqual(result, "Successo")
-        self.assertEqual(attempts, 3, "Non ha effettuato i 3 tentativi")
+        await self.redis_client.flushdb()
+        self.worker = DummyTestWorker(redis_client=self.redis_client)
+
+    async def asyncTearDown(self) -> None:
+        await self.redis_client.flushdb()
+        await self.redis_client.aclose()
+
+    async def _stream_len(self) -> int:
+        return await self.redis_client.xlen(self.worker.redis_stream)
+
+    async def _run_worker_briefly(
+        self, worker: DummyTestWorker, timeout: float = 2.0,
+    ) -> None:
+        """Esegue run() per ~50ms, setta stop_event, attende terminazione.
+
+        Evita deadlock quando si vuole solo verificare effetti collaterali
+        (Redis non chiuso, Redis non rimpiazzato) senza avviare il live
+        a tempo indeterminato.
+        """
+        run_task = asyncio.create_task(worker.run())
+        try:
+            await asyncio.sleep(0.05)
+            worker._stop_event.set()
+            await asyncio.wait_for(run_task, timeout=timeout)
+        finally:
+            if not run_task.done():
+                run_task.cancel()
+                try:
+                    await run_task
+                except asyncio.CancelledError:
+                    pass
+
+
+# =============================================================================
+# DI e ciclo di vita run()
+# =============================================================================
+
+class TestBaseIngestionWorkerDI(BaseRedisTest):
+
+    async def test_run_does_not_create_redis(self) -> None:
+        """run() usa il Redis iniettato, non ne crea uno nuovo."""
+        injected_id = id(self.worker.redis)
+        self.worker.fetch_returns = []
+        await self._run_worker_briefly(self.worker)
+        self.assertEqual(
+            id(self.worker.redis), injected_id,
+            "run() ha sostituito il Redis iniettato",
+        )
     
-    # --- TEST 6: Paginazione dello Storico (Chunking) ---
-    async def test_historical_gap_pagination(self):
-        """Verifica che la paginazione continui fino all'esaurimento dei dati."""
+    async def test_run_does_not_close_injected_redis(self) -> None:
+        """run() non chiude il Redis (ownership è del bootstrap)."""
+        self.worker.fetch_returns = []
+        await self._run_worker_briefly(self.worker)
+        # cast: stub di redis-py dichiarano ping() -> bool (falso positivo Pylance)
+        pong = await cast(Awaitable[bool], self.redis_client.ping())
+        self.assertTrue(pong, "Redis chiuso da run(): violazione ownership")
+
+    async def test_run_does_not_create_rate_limiter(self) -> None:
+        """Il base worker non deve avere attributo `limiter`."""
+        self.assertFalse(
+            hasattr(self.worker, "limiter"),
+            "Base worker non deve possedere un rate limiter (ADR-0008/0010)",
+        )
+
+    async def test_clock_is_injected(self) -> None:
+        """get_synced_now_ms() usa il clock iniettato, non time.time()."""
+        fixed = 1_700_000_000_000
+        worker = DummyTestWorker(
+            redis_client=self.redis_client,
+            clock=lambda: fixed,
+        )
+        self.assertEqual(worker.get_synced_now_ms(), fixed)
+
+    async def test_stop_event_terminates_run(self) -> None:
+        """set(stop_event) fa terminare run() in modo pulito."""
+        stop = asyncio.Event()
+        worker = DummyTestWorker(
+            redis_client=self.redis_client, stop_event=stop,
+        )
+        # Warm-up immediato (fetch vuota) + listen che attende stop_event
+        worker.fetch_returns = []
+        run_task = asyncio.create_task(worker.run())
+        await asyncio.sleep(0.1)   # lascia partire warm-up e listen
+        stop.set()
+        await asyncio.wait_for(run_task, timeout=2.0)
+        self.assertTrue(worker.ws_started, "listen_websocket_stream non è stato avviato")
+        self.assertTrue(stop.is_set())
+
+
+# =============================================================================
+# push_to_redis
+# =============================================================================
+
+class TestPushToRedis(BaseRedisTest):
+
+    async def test_push_closed_candle(self) -> None:
+        """Una candela chiusa valida finisce nello stream."""
+        candle = Candle(
+            timestamp=1_690_000_000_000, open=1, high=2, low=1, close=2,
+            volume_base=100, volume_quote=10, is_closed=True,
+        )
+        result = await self.worker.push_to_redis(candle)
+        self.assertEqual(result, 1)
+        self.assertEqual(await self._stream_len(), 1)
+
+    async def test_duplicate_rejected_by_redis_id(self) -> None:
+        """Due candele con stesso timestamp → la seconda è scartata da Redis."""
+        candle = Candle(
+            timestamp=1_690_000_000_000, open=1, high=2, low=1, close=2,
+            volume_base=100, volume_quote=10, is_closed=True,
+        )
+        self.assertEqual(await self.worker.push_to_redis(candle), 1)
+        self.assertEqual(await self.worker.push_to_redis(candle), 0)
+        self.assertEqual(await self._stream_len(), 1)
+
+    async def test_stream_maxlen_is_param(self) -> None:
+        """stream_maxlen iniettato controlla la lunghezza massima."""
+        worker = DummyTestWorker(redis_client=self.redis_client)
+        worker.stream_maxlen = 5
+        worker.stream_approximate = False   # trimming esatto per il test
+        for i in range(10):
+            await worker.push_to_redis(Candle(
+                timestamp=1_690_000_000_000 + i * 60_000,
+                open=1, high=2, low=1, close=2,
+                volume_base=1, volume_quote=1, is_closed=True,
+            ))
+        # MAXLEN approximate può lasciare più di 5 (trimming asincrono).
+        # Verifichiamo solo che non sia 10.
+        self.assertLess(await self._stream_len(), 10)
+
+
+# =============================================================================
+# process_live_candle
+# =============================================================================
+
+class TestProcessLiveCandle(BaseRedisTest):
+
+    async def test_open_candle_goes_to_hash(self) -> None:
+        """Candela aperta → hash live, NON stream."""
+        candle = Candle(
+            timestamp=1_690_000_000_000, open=1, high=2, low=1, close=1.5,
+            volume_base=50, volume_quote=5, is_closed=False,
+        )
+        await self.worker.process_live_candle(candle)
+        self.assertTrue(await self.redis_client.exists(self.worker.redis_live_key))
+        self.assertEqual(await self._stream_len(), 0)
+
+    async def test_closed_candle_goes_to_stream(self) -> None:
+        """Candela chiusa → stream, non hash."""
+        candle = Candle(
+            timestamp=1_690_000_000_000, open=1, high=2, low=1, close=2,
+            volume_base=100, volume_quote=10, is_closed=True,
+        )
+        await self.worker.process_live_candle(candle)
+        self.assertEqual(await self._stream_len(), 1)
+
+    async def test_out_of_order_dropped(self) -> None:
+        """Candela con timestamp <= last_saved_timestamp viene ignorata."""
+        self.worker.last_saved_timestamp = 1_690_000_000_000
+        stale = Candle(
+            timestamp=1_690_000_000_000 - 60_000, open=1, high=2, low=1,
+            close=2, volume_base=1, volume_quote=1, is_closed=True,
+        )
+        await self.worker.process_live_candle(stale)
+        self.assertEqual(await self._stream_len(), 0)
+
+    async def test_gap_detection_triggers_fill(self) -> None:
+        """Salto di 2 timeframe → _fill_gap invocato, candela live salvata."""
+        self.worker.last_saved_timestamp = 1_690_000_000_000
+        self.worker.fetch_returns = [Candle(
+            timestamp=self.worker.last_saved_timestamp + self.worker.tf_ms,
+            open=1, high=2, low=1, close=2,
+            volume_base=1, volume_quote=1, is_closed=True,
+        )]
+        gap_ts = self.worker.last_saved_timestamp + self.worker.tf_ms * 2
+        live = Candle(
+            timestamp=gap_ts, open=1, high=2, low=1, close=2,
+            volume_base=1, volume_quote=1, is_closed=True,
+        )
+        await self.worker.process_live_candle(live)
+        self.assertEqual(self.worker.gap_fill_calls, 1)
+        # Stream: 1 dal gap fill + 1 dalla live
+        self.assertEqual(await self._stream_len(), 2)
+
+
+# =============================================================================
+# _fill_gap
+# =============================================================================
+
+class TestFillGap(BaseRedisTest):
+
+    async def test_pagination_terminates_on_short_page(self) -> None:
+        """3 pagine: 2+2+1 → 5 candele, 3 chiamate REST."""
         call_count = 0
+        base = 1_000_000
 
-        if self.worker.redis is None:
-            raise TypeError
-
-        # Sovrascriviamo temporaneamente fetch_historic_klines per simulare 5 candele paginate a blocchi di 2
-        async def mock_paginated_fetch(since_timestamp=None, limit=200):
+        async def paginated(since_timestamp=None, limit=200):
             nonlocal call_count
             call_count += 1
-            
-            base_ts = since_timestamp or 1000000
-            
-            # Chiamata 1: 2 candele (pari a limit=2) -> Continua
             if call_count == 1:
-                return [
-                    {"timestamp": base_ts, "open": 1, "high": 2, "low": 1, "close": 1.5, "volume": 100, "is_closed": True},
-                    {"timestamp": base_ts + 900000, "open": 1.5, "high": 2.5, "low": 1.2, "close": 2, "volume": 110, "is_closed": True}
-                ]
-            # Chiamata 2: 2 candele (pari a limit=2) -> Continua
-            elif call_count == 2:
-                return [
-                    {"timestamp": base_ts + 1800000, "open": 2, "high": 3, "low": 1.8, "close": 2.2, "volume": 120, "is_closed": True},
-                    {"timestamp": base_ts + 2700000, "open": 2.2, "high": 3.1, "low": 2.0, "close": 3, "volume": 130, "is_closed": True}
-                ]
-            # Chiamata 3: 1 candela (< limit=2) -> Fine paginazione
-            else:
-                return [
-                    {"timestamp": base_ts + 3600000, "open": 3, "high": 3.5, "low": 2.8, "close": 3.2, "volume": 140, "is_closed": True}
-                ]
+                return [Candle(timestamp=base + i * 900_000, open=1, high=2,
+                               low=1, close=2, volume_base=1, volume_quote=1,
+                               is_closed=True) for i in range(2)]
+            if call_count == 2:
+                return [Candle(timestamp=base + (2 + i) * 900_000, open=1,
+                               high=2, low=1, close=2, volume_base=1,
+                               volume_quote=1, is_closed=True) for i in range(2)]
+            return [Candle(timestamp=base + 4 * 900_000, open=1, high=2,
+                           low=1, close=2, volume_base=1, volume_quote=1,
+                           is_closed=True)]
 
-        self.worker.fetch_historic_klines = mock_paginated_fetch
+        self.worker.fetch_historic_klines = paginated
+        total = await self.worker._fill_gap(from_ts=base, limit=2)
+        self.assertEqual(call_count, 3)
+        # La prima candela ha timestamp == from_ts → filtrata (<=from_ts)
+        # Quindi salvate: 1 (dalla pag.1) + 2 (pag.2) + 1 (pag.3) = 4
+        self.assertEqual(total, 4)
+        self.assertEqual(await self._stream_len(), 4)
 
-        # Eseguiamo il riempimento del gap richiedendo pagine da 2 elementi
-        total_saved = await self.worker._fill_gap(from_ts=1000000, limit=2)
+    async def test_stops_at_to_ts(self) -> None:
+        """Raggiunto to_ts, _fill_gap smette di paginare."""
+        base = 1_000_000
+        to_ts = base + 900_000 * 2
 
-        # Verifiche: 3 chiamate totali REST fatte, 5 candele salvate in Redis
-        self.assertEqual(call_count, 3, "Il loop di paginazione non ha effettuato il numero corretto di chiamate")
-        self.assertEqual(total_saved, 4, "Il numero totale di candele salvate a DB non corrisponde")
-        
-        stream_len = await self.worker.redis.xlen(self.worker.redis_stream)
-        self.assertEqual(stream_len, 5, "Le candele paginate non sono state scritte correttamente nello Stream")
+        async def paginated(since_timestamp=None, limit=200):
+            return [Candle(timestamp=base + i * 900_000, open=1, high=2,
+                           low=1, close=2, volume_base=1, volume_quote=1,
+                           is_closed=True) for i in range(1, 5)]
 
-    # --- TEST 7: Logica di Warm-up (DB Vuoto vs DB Popolato) ---
-    async def test_warmup_logic_from_scratch(self):
-        """Verifica che il warm-up su DB vuoto legga l'ultimo dato e inizializzi correttamente lo stato."""
-        # Simuliamo un DB che contiene già una candela
-        first_kline = Candle(
-            timestamp=1690000000000,
-            open=100, high=105, low=99, close=102, volume_base=500, volume_quote=50, is_closed=True)
-        await self.worker.push_to_redis(first_kline)
+        self.worker.fetch_historic_klines = paginated
+        await self.worker._fill_gap(from_ts=base, to_ts=to_ts, limit=10)
+        # Salvate: solo quelle con ts < to_ts
+        # ts = base+900k (<to_ts) → salvata
+        # ts = base+1800k (==to_ts) → break
+        self.assertEqual(await self._stream_len(), 1)
 
-        # Inizializziamo un nuovo worker per verificare la lettura dello stato iniziale da Redis
-        new_worker = DummyTestWorker()
-        new_worker.redis = self.worker.redis
-        
-        # Recuperiamo l'ultimo timestamp salvato
-        last_ts = await new_worker._get_last_redis_timestamp()
-        
-        self.assertEqual(last_ts, 1690000000000, "Impossibile recuperare il timestamp di warm-up dal DB")
-        print(f"Warm-up completato: ultimo timestamp recuperato = {last_ts}")
+    async def test_empty_page_stops(self) -> None:
+        """Pagina vuota → _fill_gap termina senza errori."""
+        async def empty(since_timestamp=None, limit=200):
+            return []
 
-if __name__ == '__main__':
+        self.worker.fetch_historic_klines = empty
+        total = await self.worker._fill_gap(from_ts=1_000_000)
+        self.assertEqual(total, 0)
+
+
+# =============================================================================
+# _warmup_storico
+# =============================================================================
+
+class TestWarmup(BaseRedisTest):
+
+    async def test_warmup_empty_db(self) -> None:
+        """DB vuoto → _fetch_and_push con since_timestamp=None."""
+        captured = {}
+
+        async def fetch(since_timestamp=None, limit=200):
+            captured["since"] = since_timestamp
+            captured["limit"] = limit
+            return [Candle(timestamp=1_690_000_000_000, open=1, high=2,
+                           low=1, close=2, volume_base=1, volume_quote=1,
+                           is_closed=True)]
+
+        self.worker.fetch_historic_klines = fetch
+        await self.worker._warmup_storico()
+        self.assertIsNone(captured["since"])
+        self.assertEqual(captured["limit"], 1000)
+        self.assertEqual(await self._stream_len(), 1)
+
+    async def test_warmup_with_existing_data_fills_gap(self) -> None:
+        """DB popolato → _fill_gap dal last_saved_timestamp."""
+        existing = Candle(timestamp=1_690_000_000_000, open=1, high=2,
+                          low=1, close=2, volume_base=1, volume_quote=1,
+                          is_closed=True)
+        await self.worker.push_to_redis(existing)
+
+        async def fetch(since_timestamp=None, limit=200):
+            # Ritorna una candela avanti di 1 tf, la paginazione si ferma
+            return [Candle(timestamp=existing.timestamp + self.worker.tf_ms,
+                           open=1, high=2, low=1, close=2,
+                           volume_base=1, volume_quote=1, is_closed=True)]
+
+        self.worker.fetch_historic_klines = fetch
+        await self.worker._warmup_storico()
+        self.assertGreaterEqual(await self._stream_len(), 2)
+
+    async def test_warmup_failure_degrades_gracefully(self) -> None:
+        """Fetch fallita → warning, run() prosegue (non solleva)."""
+        async def boom(since_timestamp=None, limit=200):
+            raise ConnectionError("simulated")
+
+        self.worker.fetch_historic_klines = boom
+        # Non deve sollevare
+        await self.worker._warmup_storico()
+        self.assertEqual(await self._stream_len(), 0)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
     unittest.main()

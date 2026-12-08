@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import math
 
 @dataclass(slots=True)
 class Candle:
@@ -70,3 +71,22 @@ class Candle:
         fields = self.to_redis_stream_fields(symbol)
         fields["is_closed"] = "1" if self.is_closed else "0"
         return fields
+
+    def is_valid(self) -> bool:
+        """Validazione di dominio: valori finiti, OHLC coerenti, timestamp positivo."""
+        if self.timestamp <= 0:
+            return False
+        values = (
+            self.open, self.high, self.low, self.close,
+            self.volume_base, self.volume_quote,
+        )
+        if not all(math.isfinite(v) for v in values):
+            return False
+        # Coerenza OHLC
+        if self.high < max(self.open, self.close, self.low):
+            return False
+        if self.low > min(self.open, self.close, self.high):
+            return False
+        if self.volume_base < 0 or self.volume_quote < 0:
+            return False
+        return True
