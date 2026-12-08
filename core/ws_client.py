@@ -12,6 +12,8 @@ from websockets.asyncio.client import ClientConnection as WsConnectionType
 from websockets.exceptions import WebSocketException, ConnectionClosedError
 from websockets.protocol import State
 
+from core.exceptions import FatalWorkerError
+
 logger = logging.getLogger(__name__)
 
 
@@ -150,6 +152,10 @@ class AsyncWsClient:
             await self._ws.close()
         logger.info("WebSocket client fermato per %s", self.url)
 
+    @property
+    def listen_task(self) -> asyncio.Task | None:
+        return self._listen_task
+
     async def send(self, message: str) -> None:
         """Invia una stringa di dati grezzi sul socket attivo.
 
@@ -279,6 +285,9 @@ class AsyncWsClient:
                 await callback(*args)
             else:
                 callback(*args)
+        except FatalWorkerError as e:
+            logger.error("FatalWorkerError nella callback WS: %s", e, exc_info=True)
+            raise
         except Exception as e:
             logger.exception("Errore nella callback WS: %s", e)
 

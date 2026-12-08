@@ -5,7 +5,7 @@ import hmac
 import inspect
 import json
 
-from typing import Dict, Optional, Callable, Awaitable, Any, Optional, Union
+from typing import Dict, Optional, Callable, Awaitable, Any, Optional, Union, cast
 
 import time
 import logging
@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from core.rate_limiter import LocalFixedWindow, LocalSlidingWindow
 from core.ws_client import AsyncWsClient
+from core.exceptions import FatalWorkerError, WatchdogTriggeredError
 
 
 logger = logging.getLogger(__name__)
@@ -219,7 +220,9 @@ class BitgetWsClient:
                  api_secret: Optional[str] = None,
                  passphrase: Optional[str] = None,
                  silence_timeout: float = 60.0,
-                 before_send: Optional[Callable[[dict], Awaitable[dict]]] = None
+                 before_send: Optional[Callable[[dict], Awaitable[dict]]] = None,
+                 watchdog_interval: float = 30.0,
+                 watchdog_max_failures: int = 3,
                  ):
         """Inizializza il client WebSocket Bitget V3.
 
@@ -231,6 +234,8 @@ class BitgetWsClient:
             passphrase: Passphrase delle API.
             silence_timeout: Tempo massimo in secondi di inattività prima di forzare il reset.
             before_send: Hook asincrono opzionale eseguito prima di serializzare e inviare un payload.
+            watchdog_interval: Intervallo in secondi tra i controlli del watchdog.
+            watchdog_max_failures: Numero massimo di fallimenti consentiti prima di forzare il crash.
         """
         if private:
             url = _DEMO_PRIVATE if demo else _PROD_PRIVATE
@@ -243,7 +248,14 @@ class BitgetWsClient:
             silence_timeout=silence_timeout
         )
         self._before_send = before_send
-        # resto invariato
+        
+        # Watchdog per rilevare disconnessioni prolungate
+        self._watchdog_interval = watchdog_interval
+        self._watchdog_max_failures = watchdog_max_failures
+        self._watchdog_task: Optional[asyncio.Task] = None
+        self._running: bool = False
+        
+        # Gestori di callback del client WebSocket sottostante
         self._client.on_message = self._handle_raw_message
         self._client.on_connect = self._on_reconnect
         self._client.on_error = self._on_ws_error
@@ -270,14 +282,93 @@ class BitgetWsClient:
         self._sub_throttle = LocalFixedWindow(capacity=240, window_sec=3600.0)
 
     async def start(self) -> None:
-        """Avvia la connessione del client WebSocket sottostante e il loop di gestione."""
-        logger.info("Avvio BitgetWsClient su %s", self._client.url)
+        """Avvia il client WS e attende fino alla sua terminazione.
+
+        Ritorna quando:
+        - il watchdog rileva una disconnessione persistente (solleva RuntimeError)
+        - stop() viene chiamato (ritorna normalmente)
+
+        Il worker deve orchestrare start() e stop_event con asyncio.wait:
+        se start() solleva, il worker propaga al bootstrap, che riavvia il container.
+        """
+        if self._running:
+            return
+        self._running = True
         await self._client.start()
+        self._watchdog_task = asyncio.create_task(self._watchdog())
+        logger.info("BitgetWsClient avviato (watchdog %ds/%d)", int(self._watchdog_interval), self._watchdog_max_failures)
+
+        listen_task = cast(asyncio.Task, self._client.listen_task)
+        try:
+            done, pending = await asyncio.wait(
+                [self._watchdog_task, listen_task],
+                return_when=asyncio.FIRST_COMPLETED)
+
+            for task in pending:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            for task in done:
+                if task.cancelled():
+                    logger.info("Task completato ma cancellato: %s", task)
+                else:
+                    exception = task.exception()
+                    if exception is not None:
+                        raise exception # propaga FatalWorkerError
+
+
+        except asyncio.CancelledError:
+            logger.info("BitgetWsClient start() cancellato, arresto in corso...")
+            raise
+        
+        finally:
+            self._running = False
+
+    async def _watchdog(self) -> None:
+        """Rileva lo stato di disconnessione persistente e forza il crash del worker.
+
+        Diverso da silence_timeout (che agisce sul socket attivo): qui si
+        interviene quando il _reconnect_loop del transport non riesce a
+        ristabilire la connessione. Dopo N check falliti, solleva RuntimeError:
+        il worker propaga al bootstrap, il container viene riavviato.
+        """
+        consecutive_failures = 0
+        try:
+            while self._running:
+                await asyncio.sleep(self._watchdog_interval)
+                if self._client.is_connected:
+                    if consecutive_failures > 0:
+                        logger.info("Watchdog WS: riconnesso dopo %d check falliti",
+                                    consecutive_failures)
+                    consecutive_failures = 0
+                    continue
+                consecutive_failures += 1
+                logger.warning("Watchdog WS: disconnesso (%d/%d)",
+                               consecutive_failures, self._watchdog_max_failures)
+                if consecutive_failures >= self._watchdog_max_failures:
+                    logger.error("Watchdog WS: soglia superata, forzo crash")
+                    elapsed = consecutive_failures * self._watchdog_interval
+                    raise WatchdogTriggeredError(component="BitgetWsClient",
+                        elapsed_sec=elapsed,)
+        except asyncio.CancelledError:
+            raise
+
 
     async def stop(self) -> None:
         """Arresta formalmente la connessione WebSocket e rilascia le risorse."""
         logger.info("Arresto BitgetWsClient su %s", self._client.url)
+        self._running = False
+        if self._watchdog_task and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
+            try:
+                await self._watchdog_task
+            except asyncio.CancelledError:
+                pass
         await self._client.stop()
+        logger.info("BitgetWsClient fermato")
 
     async def _send_payload(self, payload: dict) -> None:
         """Serializza e invia un payload JSON applicando l'hook before_send e il throttle a 10 msg/s.
@@ -492,6 +583,9 @@ class BitgetWsClient:
                 await callback(*args)
             else:
                 callback(*args)
+        except FatalWorkerError as e:
+            logger.error("FatalWorkerError durante l'esecuzione della callback utente Bitget WS: %s", e, exc_info=True)
+            raise
         except Exception:
             logger.error("Eccezione durante l'esecuzione della callback utente Bitget WS", exc_info=True)
 

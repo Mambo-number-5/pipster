@@ -64,3 +64,77 @@ class RateLimitError(RetryableWithDelay):
         self.status = status
         self.body = body
         self.url = url
+
+
+class FatalWorkerError(RuntimeError):
+    """Errore fatale: il worker non può continuare, deve crashare.
+
+    Il bootstrap (`exchanges/<x>/main.py`) chiude le risorse e ritorna exit 1.
+    Docker (`restart: unless-stopped`) riavvia il container. Il warm-up
+    al riavvio recupera il gap.
+    """
+
+
+class RedisUnavailableError(FatalWorkerError):
+    """Redis inutilizzabile persistentemente (soglia ADR-0012 superata,
+    o coda bounded piena per timeout, ADR-0013)."""
+
+
+class WatchdogTriggeredError(FatalWorkerError):
+    """Il watchdog ha rilevato un guasto persistente che richiede il riavvio del worker.
+
+    Sollevata quando un watchdog interno (es. ``BitgetWsClient._watchdog``)
+    rileva che una condizione di degrado è durata oltre la soglia configurata
+    e non può essere recuperata senza un restart del processo.
+
+    Casi d'uso previsti:
+
+    - **WebSocket disconnesso persistentemente**: il ``_reconnect_loop`` del
+      transport non riesce a ristabilire la connessione dopo N check
+      consecutivi (default: 3 x 30s = 90s). Sollevata da
+      ``BitgetWsClient._watchdog``. Il worker propaga al bootstrap, che chiude
+      le risorse e termina con exit code 1. Docker riavvia il container
+      (``restart: unless-stopped``) e il warm-up recupera il gap.
+
+    Attributi:
+        component (str): Nome del componente che ha attivato il watchdog
+            (es. ``"BitgetWsClient"``, ``"AsyncWsClient"``).
+        elapsed_sec (float): Tempo trascorso nella condizione di degrado
+            prima dell'attivazione della soglia.
+
+    Note:
+        Eredita da ``FatalWorkerError`` perché la gestione è identica agli
+        altri errori fatali: ``AsyncWsClient._invoke_callback`` e
+        ``BitgetWsClient._invoke_callback`` re-sollevano ``FatalWorkerError``
+        senza catturarla, il worker propaga al bootstrap, il container
+        riavvia. Distinguere il tipo specifico serve solo per logging e
+        diagnostica.
+    """
+
+    def __init__(
+        self,
+        component: str,
+        elapsed_sec: float,
+        message: str | None = None,
+    ):
+        if message is None:
+            message = (
+                f"{component}: watchdog attivato dopo {elapsed_sec:.0f}s "
+                f"in stato di degrado"
+            )
+        super().__init__(message)
+        self.component = component
+        self.elapsed_sec = elapsed_sec
+
+
+class BackpressureTimeout(FatalWorkerError):
+    """La coda bounded è rimasta piena oltre il timeout: la dipendenza a valle non risponde.
+
+    Sollevata da `core.queue.BoundedMessageQueue.put()` quando il producer
+    attende più di `put_timeout` per accodare un messaggio. Indica che il
+    consumer (che scrive su Redis o altro downstream) è bloccato.
+
+    Generica per scelta: il componente `BoundedMessageQueue` non conosce
+    la dipendenza a valle (Redis oggi, altro domani). Il worker concreto
+    può wrapparla in un'eccezione più specifica.
+    """
