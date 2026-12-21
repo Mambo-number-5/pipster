@@ -35,9 +35,7 @@ from core.rate_limiter import (
 
 logger = logging.getLogger(__name__)
 
-T = TypeVar("T")
-
-def _as(proto: object, cls: type[T]) -> T:
+def _as[T](proto: object, cls: type[T]) -> T:
     """Narrow con assert: se proto non è cls, fallisce subito con messaggio chiaro."""
     assert isinstance(proto, cls), f"expected {cls.__name__}, got {type(proto).__name__}"
     return proto
@@ -1202,8 +1200,6 @@ class TestPeekUsesPeekScriptOnly(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(peek_calls), 1)
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    from core.logging_setup import configure as _configure
+    _configure(level="INFO")
     unittest.main()

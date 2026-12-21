@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 # 1. Installazione pacchetti di sistema (Il blocco più pesante: 450MB)
 # Lo mettiamo in cima perché una volta fatto, non lo toccherai quasi mai.

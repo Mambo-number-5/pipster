@@ -8,7 +8,6 @@ Non copre: RedisTokenBucket (test_rate_limiter.py), retry_async
 (test_utils.py). Quei test vivono nei rispettivi file.
 """
 import asyncio
-import os
 import logging
 import unittest
 from typing import Awaitable, cast
@@ -17,6 +16,8 @@ import redis.asyncio as redis
 
 from core.base_ingestion import BaseIngestionWorker
 from core.models import Candle
+
+from tests.integration._env import redis_host, redis_port, redis_db_test, socket_timeout, socket_connect_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -75,12 +76,12 @@ class BaseRedisTest(unittest.IsolatedAsyncioTestCase):
     """Setup/teardown condiviso: Redis db 15, flush per isolamento."""
 
     async def asyncSetUp(self) -> None:
-        host = os.getenv("REDIS_HOST", "localhost")
-        port = int(os.getenv("REDIS_PORT", 6379))
+        host = redis_host()
+        port = redis_port()
         self.redis_client = redis.Redis(
-            host=host, port=port, db=15, decode_responses=True,
-            socket_timeout=float(os.getenv("REDIS_SOCKET_TIMEOUT", 5.0)),
-            socket_connect_timeout=float(os.getenv("REDIS_SOCKET_CONNECT_TIMEOUT", 5.0))
+            host=host, port=port, db=redis_db_test(), decode_responses=True,
+            socket_timeout=socket_timeout(),
+            socket_connect_timeout=socket_connect_timeout()
         )
         await self.redis_client.flushdb()
         self.worker = DummyTestWorker(redis_client=self.redis_client)
@@ -380,8 +381,6 @@ class TestWarmup(BaseRedisTest):
 
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    from core.logging_setup import configure as _configure
+    _configure(level="INFO")
     unittest.main()

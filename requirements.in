@@ -5,9 +5,10 @@ ccxt
 websockets
 
 # Tooling & Debug
-python-dotenv
 debugpy
 ipython
+pydantic
+pydantic-settings
 
 # Grafici (per il backtest)
 matplotlib

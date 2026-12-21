@@ -7,6 +7,9 @@ from core.queue import BoundedMessageQueue
 
 logger = logging.getLogger(__name__)
 
+from core.logging_setup import configure as configure
+configure(level="INFO")
+
 
 class TestBoundedMessageQueue(unittest.IsolatedAsyncioTestCase):
 

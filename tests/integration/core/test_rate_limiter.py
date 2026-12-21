@@ -1,9 +1,8 @@
 # tests/integration/test_rate_limiter.py
 import asyncio
 import logging
-import os
 import time
-from typing import TypeVar, Any, Awaitable, cast
+from typing import Any, Awaitable, cast
 import unittest
 from unittest.mock import AsyncMock
 
@@ -23,7 +22,7 @@ from core.rate_limiter import (
     build_resilient_sliding_window_manager
 )
 
-T = TypeVar("T")
+from tests.integration._env import redis_host, redis_port, redis_db_test
 
 logger = logging.getLogger(__name__)
 
@@ -37,12 +36,12 @@ def _redis_available(host: str = "localhost", port: int = 6379) -> bool:
         return False
 
 
-def _as(proto: object, cls: type[T]) -> T:
+def _as[T](proto: object, cls: type[T]) -> T:
     """Narrow con assert: se proto non è cls, fallisce subito con messaggio chiaro."""
     assert isinstance(proto, cls), f"expected {cls.__name__}, got {type(proto).__name__}"
     return proto
 
-def _aw(value: Any, return_cls: type[T]) -> Awaitable[T]:
+def _aw[T](value: Any, return_cls: type[T]) -> Awaitable[T]:
     """Workaround stub redis-py: i comandi sync per stub sono awaitable a runtime."""
     return cast(Awaitable[T], value)
 
@@ -51,27 +50,27 @@ def _full_key(limiter) -> str:
     assert isinstance(limiter, (RedisTokenBucket, RedisSlidingWindow))
     return f"{limiter._inner.prefix}{limiter._key}"
 
-REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
-REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+REDIS_HOST = redis_host()
+REDIS_PORT = redis_port()
 _REDIS_AVAILABLE = _redis_available(REDIS_HOST, REDIS_PORT)
 
 @unittest.skipUnless(_REDIS_AVAILABLE, f"Redis non raggiungibile su {REDIS_HOST}:{REDIS_PORT}")
 class TestRateLimiterIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
-        self.host = os.getenv("REDIS_HOST", "localhost")
-        self.port = int(os.getenv("REDIS_PORT", 6379))
+        self.host = redis_host()
+        self.port = redis_port()
         self.redis_client = redis.Redis(
-            host=self.host, port=self.port, db=15, decode_responses=True
+            host=self.host, port=self.port, db=redis_db_test(), decode_responses=True
         )
-        logger.info("[Setup] Connessione a Redis %s:%d db=15", self.host, self.port)
+        logger.info("[Setup] Connessione a Redis %s:%d db=%d", self.host, self.port, redis_db_test())
         await self.redis_client.flushdb()
-        logger.debug("[Setup] DB 15 pulito")
+        logger.debug("[Setup] DB %d pulito", redis_db_test())
 
     async def asyncTearDown(self) -> None:
         await self.redis_client.flushdb()
         await self.redis_client.aclose()
-        logger.debug("[Teardown] DB 15 pulito, connessione chiusa")
+        logger.debug("[Teardown] DB %d pulito, connessione chiusa", redis_db_test())
 
     # ---------- RedisTokenBucket ----------
 
@@ -313,10 +312,10 @@ class TestPeekNoSideEffect(unittest.IsolatedAsyncioTestCase):
     """peek() deve essere read-only su Redis reale: nessuna scrittura, TTL invariato."""
 
     async def asyncSetUp(self) -> None:
-        self.host = os.getenv("REDIS_HOST", "localhost")
-        self.port = int(os.getenv("REDIS_PORT", 6379))
+        self.host = redis_host()
+        self.port = redis_port()
         self.redis_client = redis.Redis(
-            host=self.host, port=self.port, db=15, decode_responses=True
+            host=self.host, port=self.port, db=redis_db_test(), decode_responses=True
         )
         await self.redis_client.flushdb()
 
@@ -474,10 +473,10 @@ class TestHalfOpenEndToEnd(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         from redis.backoff import NoBackoff
         from redis.asyncio.retry import Retry
-        self.host = os.getenv("REDIS_HOST", "localhost")
-        self.port = int(os.getenv("REDIS_PORT", 6379))
+        self.host = redis_host()
+        self.port = redis_port()
         self.redis_client = redis.Redis(
-            host=self.host, port=self.port, db=15, decode_responses=True
+            host=self.host, port=self.port, db=redis_db_test(), decode_responses=True
         )
         await self.redis_client.flushdb()
 
@@ -607,10 +606,10 @@ class TestEdgeCasesOnRealRedis(unittest.IsolatedAsyncioTestCase):
     """Edge case che richiedono Redis reale: no-write, dedup, hash tag, factory end-to-end."""
 
     async def asyncSetUp(self) -> None:
-        self.host = os.getenv("REDIS_HOST", "localhost")
-        self.port = int(os.getenv("REDIS_PORT", 6379))
+        self.host = redis_host()
+        self.port = redis_port()
         self.redis_client = redis.Redis(
-            host=self.host, port=self.port, db=15, decode_responses=True
+            host=self.host, port=self.port, db=redis_db_test(), decode_responses=True
         )
         await self.redis_client.flushdb()
 
@@ -804,6 +803,6 @@ class TestEdgeCasesOnRealRedis(unittest.IsolatedAsyncioTestCase):
             )
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",)
+    from core.logging_setup import configure as _configure
+    _configure(level="INFO")
     unittest.main()
