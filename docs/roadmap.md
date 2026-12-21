@@ -7,49 +7,51 @@
 
 ## Fase A — MVP Ingestion (in corso)
 
-- [x] Client WS asincrono (routing, throttle, unsubscribe, login)
-- [x] Client REST asincrono
+- [x] Client WS asincrono (routing, throttle, unsubscribe, login) — A2
+- [x] Client REST asincrono — A1
 - [x] Rate limiter distribuito (ADR-0002, ADR-0004, ADR-0005)
 - [x] Hardening rate limiter (fallback atomici, A13)
-- [ ] Worker asincrono con dependency injection
-- [ ] Debug end-to-end
-- [ ] Graceful shutdown (SIGTERM/SIGINT)
-- [ ] Logging strutturato JSON
-- [ ] Healthcheck container
-- [ ] Config centralizzata (pydantic-settings)
-- [x] Test unitari e di integrazione (continuo — tutti i moduli)
-- [x] ADR e README aggiornati
+- [x] Worker asincrono con dependency injection — A3, A4
+- [x] Debug end-to-end — A5
+- [x] Graceful shutdown (SIGTERM/SIGINT) — A6
+- [x] Logging strutturato JSON — A7
+- [ ] Healthcheck container — A8
+- [x] Config centralizzata (pydantic-settings) — A9
+- [x] Test unitari e di integrazione (continuo — tutti i moduli) — A10, A11
+- [x] ADR e README aggiornati — A12
 - [x] Contract test WS kline (D6 avviato)
-- [x] `HttpStatusError` nel transport (body accessibile al chiamante)
-- [ ] Worker per liquidazioni
+- [x] `HttpStatusError` nel transport (body accessibile al chiamante) — A14
+- [ ] Worker per liquidazioni — A15
+- [ ] WS: gestione subscribe rifiutate/confermate — A17
+- [ ] Batch push via Redis pipeline — A18
+- [ ] Circuit breaker API Bitget — A19
 
 ## Fase B — MVP in produzione
 
-- [ ] Deploy su ambiente demo Bitget
-- [ ] Test 7 giorni su BTCUSDT spot
-- [ ] Correzione bug emersi
+- [ ] Deploy su ambiente demo Bitget — B1
+- [ ] Test 7 giorni su BTCUSDT spot — B2
+- [ ] Correzione bug emersi — B3
 
 ## Fase C — Scalabilità e osservabilità
 
-- [ ] Backpressure (coda bounded)
-- [ ] Multi-simbolo sullo stesso worker
-- [ ] Consumer group Redis
-- [ ] Metriche Prometheus
-- [ ] Dashboard Grafana
-- [ ] Alerting
-- [ ] Circuit breaker sul rate limiter (ADR futuro)
-- [ ] Test di carico
+- [x] Backpressure (coda bounded) — C1, ADR-0013
+- [ ] Multi-simbolo sullo stesso worker — C2
+- [ ] Consumer group Redis — C3
+- [ ] Metriche Prometheus — C4
+- [ ] Dashboard Grafana — C5
+- [ ] Alerting — C6
+- [ ] Test di carico — C7
+- [x] Circuit breaker sul rate limiter — C8
 
 ## Fase D — Cold layer e produzione avanzata
 
-- [ ] Cold layer (Parquet/S3/MinIO)
-- [ ] CI/CD
-- [ ] Secret management
-- [ ] Dead letter stream per candele corrotte
-- [ ] Backup Redis (AOF/RDB)
-- [ ] Contract testing con Bitget demo
-- [ ] Documentazione MkDocs/Sphinx
-- [ ] Contract testing con Bitget demo (in corso: WS kline ✅, REST, altri topic)
+- [ ] Cold layer (Parquet/S3/MinIO) — D1
+- [x] CI/CD — D2 (in corso, parallelo a Fase A)
+- [ ] Secret management — D3
+- [ ] Dead letter stream per candele corrotte — D4
+- [x] Backup Redis (AOF/RDB) — D5
+- [x] Contract testing Bitget — D6 (in corso: WS kline ✅, REST ✅)
+- [ ] Documentazione sito (MkDocs/Sphinx) — D7
 
 ## Dopo l'ingestion
 
@@ -60,11 +62,13 @@
 
 ## Opzionali (post-MVP)
 
-- Multi-exchange (Bybit, Binance)
-- SBE
-- Canali liquidazione futures
-- Order book WS
-- Redis Cluster
+- Multi-exchange (Bybit, Binance) — O1
+- SBE — O2
+- Dynamic throttling adattivo — O3
+- Canali liquidazione futures — O5
+- Order book WS — O6
+- Redis Cluster — O7
+- Orchestrazione multi-worker su Kubernetes — D+
 
 ---
 
