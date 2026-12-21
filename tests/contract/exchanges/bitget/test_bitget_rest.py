@@ -23,7 +23,7 @@ from exchanges.bitget.bitget_rest import BitgetRestClient
 RUN = os.getenv("BITGET_CONTRACT_TEST") == "1"
 
 
-@unittest.skipUnless(RUN, "Contract test: set BITGET_CONTRACT_TEST=1 (richiede rete)")
+@unittest.skipUnless(RUN, "Richiede BITGET_CONTRACT_TEST=1 e BITGET_API_KEY per validare firma HMAC contro demo",)
 class TestBitgetRestContract(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
@@ -156,14 +156,14 @@ class TestBitgetRestContract(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(
         RUN and os.getenv("BITGET_API_KEY"), # "BITGET_DEMO_KEY"
-        "Richiede BITGET_DEMO_KEY per validare firma HMAC contro demo",)
+        "Richiede BITGET_CONTRACT_TEST=1 e BITGET_API_KEY per validare firma HMAC contro demo",)
     async def test_authenticated_request_with_demo_key(self) -> None:
         """Verifica che Bitget accetti la nostra firma HMAC (read-only, demo key)."""
         client = BitgetRestClient(
             api_key=os.environ["BITGET_API_KEY"],
             secret_key=os.environ["BITGET_API_SECRET"],
-            passphrase=os.getenv("BITGET_API_PASSPHRASE", ""),
-            demo=False,
+            passphrase=os.getenv("BITGET_PASSPHRASE", ""),
+            demo=True,
         )
         try:
             # Endpoint read-only autenticato (da documentazione Bitget)

@@ -200,8 +200,7 @@ con un check manuale che solleva `HttpStatusError` per 5xx (retriable) e per 4xx
 ### A15. Worker per liquidations
 
 **Motivazione**: le strategie useranno il canale `liquidation` (globale, no symbol).
-Il payload è diverso dalle candele, senza timeframe né warm-up. Serve un worker
-dedicato.
+Il payload è diverso dalle candele, senza timeframe né warm-up. Serve un worker dedicato.
 
 **Come**:
 
@@ -226,22 +225,30 @@ quando si affronta.
 ### A16. WS: gestione subscribe rifiutate e confermate
 
 **Motivazione e scopo:**  
-`BitgetWsClient` oggi logga a WARNING gli errori di subscribe (`event: error`, codice 30001) ma non li correla alla subscribe specifica, e non distingue tra degrado parziale e guasto totale. In scenario singolo-simbolo (oggi), una subscribe rifiutata significa worker inutile (nessun dato arriverà mai), ma il processo resta "up" e il watchdog del socket non scatta. In scenario multi-simbolo (C2), lo stesso comportamento è desiderabile per 1 simbolo su 10 ma catastrofico se tutti falliscono (worker "zombie"). L'osservazione è emersa in A5 con `SYMBOL=BTC/USDT` (subscribe rifiutata per formato errato, worker apparentemente sano). Serve una gestione a severità variabile, non un crash universale.
+`BitgetWsClient` oggi logga a WARNING gli errori di subscribe (`event: error`, codice 30001) ma non li correla alla subscribe specifica, e non distingue tra degrado parziale e guasto totale. In scenario singolo-simbolo (oggi), una subscribe rifiutata significa worker inutile (nessun dato arriverà mai), ma il processo resta "up" e il watchdog del socket non scatta.
+In scenario multi-simbolo (C2), lo stesso comportamento è desiderabile per 1 simbolo su 10 ma catastrofico se tutti falliscono (worker "zombie"). L'osservazione è emersa
+in A5 con `SYMBOL=BTC/USDT` (subscribe rifiutata per formato errato, worker apparentemente sano). Serve una gestione a severità variabile, non un crash universale.
 
 **Come implementarla:**  
-(1) `BitgetWsClient` mantiene `self._pending: set[SubscribeReq]` e `self._confirmed: set[SubscribeReq]`. `_send_payload` di subscribe aggiunge a `_pending`; `_handle_raw_message` su `event: subscribe` sposta l'`arg` da `_pending` a `_confirmed`; su `event: error` con `arg` rimuove da `_pending` e logga ERROR con `symbol`/`topic` specifici.
-(2) Se `_pending` si svuota con `_confirmed` vuoto e almeno una subscribe è stata inviata → `RuntimeError`
-(tutte rifiutate).
-(3) `_subscribe_watchdog` (task in `start()`): dopo 15s dal primo `start()`, se `_confirmed` è vuoto → `RuntimeError` (server non risponde alle subscribe).
-(4) Test unit: subscribe confermata (no crash), tutte rifiutate (crash), parzialmente rifiutate con almeno una confermata (no crash, log ERROR per simbolo), watchdog subscribe (crash se nessuna conferma).
-(5) Guida `bitget-ws.md` §"Gestione errori subscribe": tabella codice → azione → severità.
+(1) `BitgetWsClient` mantiene `self._pending: set[SubscribeReq]` e
+`self._confirmed: set[SubscribeReq]`. `_send_payload` di subscribe aggiunge a
+`_pending`; `_handle_raw_message` su `event: subscribe` sposta l'`arg` da
+`_pending` a `_confirmed`; su `event: error` con `arg` rimuove da `_pending` e
+logga ERROR con `symbol`/`topic` specifici. (2) Se `_pending` si svuota con
+`_confirmed` vuoto e almeno una subscribe è stata inviata → `RuntimeError`
+(tutte rifiutate). (3) `_subscribe_watchdog` (task in `start()`): dopo 15s dal
+primo `start()`, se `_confirmed` è vuoto → `RuntimeError` (server non risponde
+alle subscribe). (4) Test unit: subscribe confermata (no crash), tutte rifiutate
+(crash), parzialmente rifiutate con almeno una confermata (no crash, log ERROR
+per simbolo), watchdog subscribe (crash se nessuna conferma). (5) Guida
+`bitget-ws.md` §"Gestione errori subscribe": tabella codice → azione → severità.
 
 **Quando:**  
 Dopo A5 chiuso. Prima di A16 (liquidations). 3-4 ore (più complesso della versione originale: 3 scenari invece di 1).
 
 ---
 
-### A18. Batch push via Redis pipeline per warm-up e gap-fill
+### A17. Batch push via Redis pipeline per warm-up e gap-fill
 
 **Motivazione e scopo:**  
 `_fetch_and_push` esegue `await push_to_redis(kline)` in un loop per ogni candela della pagina REST. Con `limit=1000`, sono 1000 round-trip Redis sequenziali.
@@ -259,6 +266,24 @@ l'eccezione globale, perdendo le N-1 candele successive. Consiglio A: più robus
 
 **Quando:**  
 Dopo A17. Non blocca A5 (i 1000 warm-up attuali impiegano ~1-2s, accettabile per il demo). Diventa utile quando il gap fill è grosso (restart dopo ore di downtime) o in multi-simbolo (C2). 2-3 ore.
+
+---
+
+### A18. Circuit breaker sulle API Bitget
+
+**Motivazione e scopo:**  
+Il client REST Bitget delega a `retry_async` la gestione degli errori transitori (5xx, timeout, 429) con backoff e jitter. Ma se Bitget è irraggiungibile in modo **persistente** (manutenzione, outage, IP bannato), il retry continua a tempestare il server per tutta la durata del guasto: ogni chiamata consuma token dal rate limiter (inutilmente), riempie i log di warning, e mantiene il worker in uno stato di attesa indefinita senza una policy esplicita di recovery. Il circuit breaker rende esplicito lo stato (CLOSED/OPEN/HALF_OPEN), smette di chiamare Bitget quando è chiaramente giù, e fornisce un punto di osservabilità (metriche, alert) per distinguere "transitorio" da "persistente".
+
+**Come implementarla:**  
+(1) **Posizionamento**: il circuit breaker vive in `BitgetRestClient`, non in `AsyncHttpClient`. Motivo: la policy dipende da quali errori contano (5xx sì, 4xx business no, 429 con soglia diversa) — conoscenza exchange-specifica che l'`AsyncHttpClient` agnostico non deve avere. Stessa separazione del watchdog WS (reactive nel trasporto, fatal policy nell'exchange).  
+(2) **Stati**: wrapper attorno alle chiamate REST con tre stati. In CLOSED, comportamento normale (`retry_async` + chiamata). Dopo N errori consecutivi (es. `BITGET_CB_FAILURE_THRESHOLD=3`) → OPEN, e per `BITGET_CB_OPEN_SEC` (es. 30s) nessun tentativo a Bitget: le chiamate sollevano immediatamente `CircuitOpenError` (subclassa di `FatalWorkerError` o `NonRetriableHttpError` — da decidere in ADR). Dopo il timeout → HALF_OPEN: un singolo tentativo a Bitget; se risponde (2xx o 4xx business), torna CLOSED; se fallisce (5xx/timeout), torna OPEN per un altro ciclo con backoff.  
+(3) **Interazione con `retry_async`**: i due lavorano in serie. `retry_async` gestisce i transitori all'interno di una singola chiamata; il circuit breaker conta i fallimenti **oltre** il retry (chiamata che ha esaurito i tentativi). Se `retry_async` ha `max_retries=5`, il CB vede 1 fallimento per ogni chiamata che esce dal retry, non 5. Da documentare nell'ADR (alternativa considerata: solo retry vs retry + CB).  
+(4) **Metriche** (predisposizione per C4): esporre `circuit_state{state="closed|open|half_open"}` come Gauge e `circuit_transitions_total` come Counter, se C4 non è ancora operativo — altrimenti logga transizioni a WARNING.  
+(5) **Test**: unit (stati, transizioni, conteggio fallimenti, half-open probe, reset dopo successo, interazione con retry), integration (mock Bitget che ritorna 5xx per N chiamate, poi 200).  
+(6) **ADR dedicato** (numero da assegnare, es. ADR-0016): decisione, alternative (solo retry, CB nel transport, CB esterno con Envoy), soglie, interazione con rate limiter e retry, semantica di `CircuitOpenError` (chi la cattura, se propaga al worker).
+
+**Quando:**  
+Dopo A14 (✅ `HttpStatusError` con body accessibile — prerequisito per distinguere 5xx da 4xx). Indipendente da A15 (liquidations) e A16 (WS subscribe). Non blocca A5 (già chiuso). Priorità: prima di B1 (deploy demo) se vuoi un comportamento prevedibile in caso di outage Bitget; altrimenti in parallelo ad A7/A8 (già ✅). 6-8 ore.
 
 ---
 

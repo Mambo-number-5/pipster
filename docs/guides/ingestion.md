@@ -101,6 +101,27 @@ Per ogni candela ricevuta, `BitgetIngestionWorker` la converte in `Candle` con `
 
 Il meccanismo si basa sul fatto che Bitget pusha la stessa candela più volte durante la sua formazione (una volta per trade o ogni ~1s) con lo stesso `start`. Quando arriva una `start` diversa (la successiva), la precedente è chiusa.
 
+> **Liveness a tre livelli.**
+>
+> | Meccanismo                                                       | Dove             | Rileva                                                    | Azione                                                      |
+> | ---------------------------------------------------------------- | ---------------- | --------------------------------------------------------- | ----------------------------------------------------------- |
+> | `ping_origin_protocol=True` (proto WS ping/pong)                 | `AsyncWsClient`  | TCP half-open                                             | Chiude socket → reconnect                                   |
+> | `_silence_watchdog` (`silence_timeout`, 60s in `BitgetWsClient`) | `AsyncWsClient`  | **Session-level silence** (nessun frame, né dati né pong) | Chiude socket → reconnect                                   |
+> | `_watchdog` (30s × 3 = 90s di `is_connected == False`)           | `BitgetWsClient` | Server irraggiungibile in modo persistente                | `WatchdogTriggeredError` → crash worker → restart container |
+>
+> `_silence_watchdog` è alimentato da **tutti** i frame in arrivo, non solo
+> dalle candele. Con Bitget, `_ping_loop` invia `"ping"` ogni 30s e Bitget
+> risponde `"pong"`; il pong aggiorna `_last_message_time` e tiene vivo il
+> watchdog anche in assenza di dati (coppie illiquide). Il timeout scatta
+> solo se **nessun frame** arriva per `silence_timeout` secondi.
+>
+> **Relazione con ADR-0013 (backpressure coda).** `put_timeout` (30s) < `silence_timeout` (60s) < watchdog (90s).
+> Se il consumer è lento, `BackpressureTimeout` scatta prima della silence detection.
+> Se il WS è muto, `_silence_watchdog` scatta prima del watchdog.
+> I tre si escludono a vicenda nel caso reale.
+>
+> Vedi ADR-0010 (watchdog in `BitgetWsClient`, composizione trasporto/exchange).
+
 ### 3.3 Flush della candela live
 
 Per coppie poco liquide, il server può non pushare tick per un intero timeframe. La `_live_candle` resterebbe "aperta" per sempre, e quella candela non finirebbe mai nello stream.
@@ -373,12 +394,7 @@ Tutte le variabili da `.env` (lette da `exchanges/bitget/main.py`):
 
 ## 10. Riferimenti
 
-- Moduli: `core/base_ingestion.py`, `exchanges/bitget/ingestion.py`,
-  `exchanges/bitget/main.py`
-- Test: `tests/integration/core/test_baseingestion_engine.py`,
-  `tests/unit/exchanges/bitget/test_bitget_ingestion.py`,
-  `tests/integration/exchanges/bitget/test_bitget_ingestion_integration.py`
-- ADR: ADR-0007 (clock sync + eccezioni), ADR-0008 (rate limiting),
-  ADR-0010 (lifecycle, ownership, graceful shutdown)
-- Guide: `core/transport.md`, `core/rate-limiting.md`,
-  `exchanges/bitget/bitget-rest.md`, `exchanges/bitget/bitget-ws.md`
+- Moduli: `core/base_ingestion.py`, `exchanges/bitget/ingestion.py`, `exchanges/bitget/main.py`
+- Test: `tests/integration/core/test_baseingestion_engine.py`, `tests/unit/exchanges/bitget/test_bitget_ingestion.py`, `tests/integration/exchanges/bitget/test_bitget_ingestion_integration.py`
+- ADR: ADR-0007 (clock sync + eccezioni), ADR-0008 (rate limiting), ADR-0010 (lifecycle, ownership, graceful shutdown), ADR-0013 (backpressure coda bounded)
+- Guide: `core/transport.md`, `core/rate-limiting.md`, `exchanges/bitget/bitget-rest.md`, `exchanges/bitget/bitget-ws.md`

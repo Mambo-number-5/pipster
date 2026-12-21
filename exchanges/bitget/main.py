@@ -6,54 +6,33 @@ Responsabilità (ADR-0010):
   rate limiter). Il worker le riceve iniettate e non le chiude.
 - Installa i handler per SIGTERM/SIGINT e coordina lo shutdown via stop_event.
 - Assembla le dipendenze e invoca `worker.run()` con timeout di sicurezza.
+
+Configurazione (A9): caricata una volta via load_settings() (pydantic-settings).
+Logging (A7): configurato una volta via configure() all'avvio.
 """
 import asyncio
 import logging
-import os
 import signal
 import sys
 
 import redis.asyncio as redis
+from pydantic import ValidationError
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 
+from core.config import Settings, load_settings
+from core.logging_setup import configure
 from core.rate_limiter import build_resilient_sliding_window_manager
 from exchanges.bitget.bitget_rest import BitgetRestClient, _ENDPOINT_BUCKETS
 from exchanges.bitget.bitget_ws import BitgetWsClient
 from exchanges.bitget.ingestion import BitgetIngestionWorker
 
-logger = logging.getLogger("main")
+# Logger unico, module-level, nome stabile (non dipende da __name__,
+# che diventa "__main__" quando lanciato con `python -m`).
+logger = logging.getLogger("exchanges.bitget.main")
 
 # Timeout di shutdown: deve essere < stop_grace_period di Docker (35s)
 SHUTDOWN_TIMEOUT_SEC = 30.0
-
-
-# ---------------------------------------------------------------------------
-# Configurazione (temporanea da env; in A9 va in core/config.py con pydantic)
-# ---------------------------------------------------------------------------
-
-def _env_bool(name: str, default: bool = False) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    else:
-        return value.lower() in ("1", "true", "yes", "on")
-
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except ValueError:
-        logger.warning("Env %s non parsabile come float, uso default %s", name, default)
-        return default
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)))
-    except ValueError:
-        logger.warning("Env %s non parsabile come int, uso default %s", name, default)
-        return default
 
 
 def _build_bitget_buckets() -> dict[str, tuple[int, int]]:
@@ -69,7 +48,8 @@ def _build_bitget_buckets() -> dict[str, tuple[int, int]]:
 
 
 async def _run_until_stopped(
-    worker, stop_event: asyncio.Event, timeout: float,) -> int:
+    worker, stop_event: asyncio.Event, timeout: float,
+) -> int:
     """Esegue worker.run() finché stop_event non è settato, poi shutdown grace.
 
     Returns:
@@ -102,9 +82,8 @@ async def _run_until_stopped(
         return 0
     except asyncio.TimeoutError:
         logger.warning(
-            "Shutdown timeout (%.0fs) scaduto: forzo cancellazione", timeout,
+            "Shutdown timeout (%.1fs) scaduto: forzo cancellazione", timeout,
         )
-        # run_task è già cancellato da wait_for; aspetta la propagazione
         try:
             await run_task
         except asyncio.CancelledError:
@@ -112,43 +91,46 @@ async def _run_until_stopped(
         return 1
 
 
-# ---------------------------------------------------------------------------
-# Bootstrap
-# ---------------------------------------------------------------------------
+async def main(
+    *,
+    settings: Settings | None = None,
+    stop_event: asyncio.Event | None = None,
+    install_signal_handlers: bool = True,
+    configure_logging: bool = True,
+) -> int:
+    """Esegue il worker. Ritorna un exit code: 0 pulito, 1 errore fatale.
 
-async def main(*,
-               stop_event: asyncio.Event | None = None,
-               install_signal_handlers: bool = True) -> int:
-    """Esegue il worker. Ritorna un exit code: 0 pulito, 1 errore fatale."""
-    logging.basicConfig(
-        level=os.getenv("PIPSTER_LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    Args:
+        settings: config già validata. Se None, chiama load_settings()
+            (può sollevare ValidationError, propagata al chiamante).
+        stop_event: evento di stop iniettato (test). Se None, ne crea uno.
+        install_signal_handlers: se True, installa SIGTERM/SIGINT (default).
+        configure_logging: se True, chiama configure() con la config. I test
+            possono passare False per non toccare il root logger globale.
+    """
+    if settings is None:
+        settings = load_settings()
 
-    # --- Configurazione da env ---
-    symbol = os.environ.get("SYMBOL", "BTCUSDT")
-    timeframe = os.environ.get("TIMEFRAME", "1m")
-    inst_type = os.environ.get("INST_TYPE", "SPOT")
-    demo = _env_bool("BITGET_DEMO", False)
-    warmup_candles = _env_int("WARMUP_CANDLES", 1000)
-    queue_maxsize= _env_int("QUEUE_MAXSIZE", 2000)
-    put_timeout=_env_float("PUT_TIMEOUT", 30.0)
-
-    expected_workers_raw = os.environ.get("RATE_LIMIT_EXPECTED_WORKERS")
-    if not expected_workers_raw:
-        logger.error(
-            "RATE_LIMIT_EXPECTED_WORKERS non impostata. "
-            "Vedi docs/guides/deployment.md (ADR-0004)."
+    if configure_logging:
+        configure(
+            level=settings.core.log_level,
+            json_format=settings.core.log_json,
         )
-        return 1
-    expected_workers = int(expected_workers_raw)
+
+    logger.info(
+        "Avvio ingestion: %s %s %s (demo=%s, workers=%d)",
+        settings.core.symbol,
+        settings.core.timeframe,
+        settings.core.inst_type,
+        settings.bitget.demo,
+        settings.rate_limit.expected_workers,
+    )
 
     # --- stop_event e signal handler ---
     if stop_event is None:
         stop_event = asyncio.Event()
 
     if install_signal_handlers:
-
         def _on_signal(sig: signal.Signals) -> None:
             logger.info("Segnale %s ricevuto, avvio shutdown", sig.name)
             stop_event.set()
@@ -159,29 +141,29 @@ async def main(*,
 
     # --- Risorse di lunga durata ---
     redis_client = redis.Redis(
-        host=os.getenv("REDIS_HOST", "localhost"),
-        port=_env_int("REDIS_PORT", 6379),
-        db=_env_int("REDIS_DB", 0),
+        host=settings.redis.host,
+        port=settings.redis.port,
+        db=settings.redis.db,
         decode_responses=True,
-        socket_timeout=_env_float("REDIS_SOCKET_TIMEOUT", 10.0),
-        socket_connect_timeout=_env_float("REDIS_SOCKET_CONNECT_TIMEOUT", 10.0),
-        retry=Retry(NoBackoff(), 0)
+        socket_timeout=settings.redis.socket_timeout,
+        socket_connect_timeout=settings.redis.socket_connect_timeout,
+        retry=Retry(NoBackoff(), 0),
     )
 
     rate_limiter = build_resilient_sliding_window_manager(
         redis_client,
         exchange="bitget",
         buckets=_build_bitget_buckets(),
-        expected_workers=expected_workers,
-        safety_factor=_env_float("RATE_LIMIT_FALLBACK_SAFETY_FACTOR", 0.8),
-        cooldown_sec=_env_float("RATE_LIMIT_FALLBACK_COOLDOWN_SEC", 5.0),
+        expected_workers=settings.rate_limit.expected_workers,
+        safety_factor=settings.rate_limit.safety_factor,
+        cooldown_sec=settings.rate_limit.cooldown_sec,
     )
 
     rest_client = BitgetRestClient(
-        api_key=os.getenv("BITGET_API_KEY", ""),
-        secret_key=os.getenv("BITGET_API_SECRET", ""),
-        passphrase=os.getenv("BITGET_PASSPHRASE", ""),
-        demo=demo,
+        api_key=settings.bitget.api_key.get_secret_value(),
+        secret_key=settings.bitget.api_secret.get_secret_value(),
+        passphrase=settings.bitget.passphrase.get_secret_value(),
+        demo=settings.bitget.demo,
         rate_limiter=rate_limiter,
     )
 
@@ -192,26 +174,21 @@ async def main(*,
 
     ws_client = BitgetWsClient(
         private=False,
-        demo=demo,
+        demo=settings.bitget.demo,
         before_send=_before_send,
     )
 
     worker = BitgetIngestionWorker(
-        symbol=symbol,
-        timeframe=timeframe,
-        inst_type=inst_type,
+        symbol=settings.core.symbol,
+        timeframe=settings.core.timeframe,
+        inst_type=settings.core.inst_type,
         redis_client=redis_client,
         rest_client=rest_client,
         ws_client=ws_client,
         stop_event=stop_event,
-        warmup_candles=warmup_candles,
-        queue_maxsize=queue_maxsize,
-        put_timeout=put_timeout
-    )
-
-    logger.info(
-        "Avvio ingestion: %s %s %s (demo=%s, workers=%d)",
-        symbol, timeframe, inst_type, demo, expected_workers,
+        warmup_candles=settings.core.warmup_candles,
+        queue_maxsize=settings.queue.queue_maxsize,
+        put_timeout=settings.queue.put_timeout,
     )
 
     # --- Esecuzione con shutdown coordinato ---
@@ -225,26 +202,30 @@ async def main(*,
         exit_code = 1
     finally:
         logger.info("Chiusura risorse...")
-        
         try:
             await ws_client.stop()
         except Exception:
             logger.exception("Errore chiusura WS client")
-        
         try:
             await rest_client.close()
         except Exception:
             logger.exception("Errore chiusura REST client")
-        
         try:
             await redis_client.aclose()
         except Exception:
             logger.exception("Errore chiusura Redis")
-        
         logger.info("Shutdown completato (exit=%d)", exit_code)
 
     return exit_code
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    try:
+        sys.exit(asyncio.run(main()))
+    except ValidationError as e:
+        print(
+            f"Configurazione non valida:\n{e}\n"
+            f"Vedi docs/guides/deployment.md per le variabili richieste.",
+            file=sys.stderr,
+        )
+        sys.exit(1)

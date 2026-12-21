@@ -9,7 +9,6 @@ Non copre il formato reale Bitget (contract test) né il bootstrap (A5).
 import asyncio
 import json
 import logging
-import os
 import unittest
 from types import SimpleNamespace
 from typing import Awaitable, cast
@@ -20,6 +19,8 @@ import redis.asyncio as redis
 
 from core.models import Candle
 from exchanges.bitget.ingestion import BitgetIngestionWorker
+
+from tests.integration._env import redis_host, redis_port, redis_db_test, socket_timeout, socket_connect_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -98,11 +99,11 @@ def _make_worker(redis_client, rest, ws, stop_event=None):
 class TestBitgetIngestionIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
-        host = os.getenv("REDIS_HOST", "localhost")
-        port = int(os.getenv("REDIS_PORT", 6379))
-        self.redis_client = redis.Redis(host=host, port=port, db=15, decode_responses=True,
-                                        socket_timeout=float(os.getenv("REDIS_SOCKET_TIMEOUT", 5.0)),
-                                        socket_connect_timeout=float(os.getenv("REDIS_SOCKET_CONNECT_TIMEOUT", 5.0)))
+        host = redis_host()
+        port = redis_port()
+        self.redis_client = redis.Redis(host=host, port=port, db=redis_db_test(), decode_responses=True,
+                                        socket_timeout=socket_timeout(),
+                                        socket_connect_timeout=socket_connect_timeout())
         await self.redis_client.flushdb()
         self.rest = FakeRestClient()
         self.ws = FakeWsClient()
@@ -151,8 +152,9 @@ class TestBitgetIngestionIntegration(unittest.IsolatedAsyncioTestCase):
         stream_len = await self.redis_client.xlen(self.worker.redis_stream)
         self.assertEqual(stream_len, 1)
         entries = await self.redis_client.xrange(self.worker.redis_stream)
-        self.assertEqual(entries[0][1]["timestamp"], "1690000000000")
-        self.assertEqual(entries[0][1]["close"], "1.5")
+        if entries is not None and entries[0] is not None and entries[0][1] is not None:
+            self.assertEqual(entries[0][1]["timestamp"], "1690000000000")
+            self.assertEqual(entries[0][1]["close"], "1.5")
         # La nuova live è nell'hash
         live_hash2 = await cast(Awaitable[dict[str, str]], self.redis_client.hgetall(self.worker.redis_live_key))
         self.assertEqual(live_hash2["timestamp"], "1690000060000")
@@ -187,10 +189,11 @@ class TestBitgetIngestionIntegration(unittest.IsolatedAsyncioTestCase):
         stream_len = await self.redis_client.xlen(self.worker.redis_stream)
         self.assertGreaterEqual(stream_len, 3)
         entries = await self.redis_client.xrange(self.worker.redis_stream)
-        timestamps = [int(e[1]["timestamp"]) for e in entries]
-        self.assertIn(1690000000000, timestamps)
-        self.assertIn(1690000060000, timestamps)   # gap colmato
-        self.assertIn(gap_ts, timestamps)          # candela live chiusa
+        if entries is not None:
+            timestamps = [int(e[1]["timestamp"]) for e in entries if e[1] is not None]
+            self.assertIn(1690000000000, timestamps)
+            self.assertIn(1690000060000, timestamps)   # gap colmato
+            self.assertIn(gap_ts, timestamps)          # candela live chiusa
 
     # =============================================================================
     # Duplicati nativi Redis
@@ -223,12 +226,11 @@ class TestBitgetIngestionIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.worker._live_candle)
         self.assertEqual(await self.redis_client.xlen(self.worker.redis_stream), 1)
         entries = await self.redis_client.xrange(self.worker.redis_stream)
-        self.assertEqual(entries[0][1]["timestamp"], "1690000000000")
+        if entries is not None and entries[0] is not None and entries[0][1] is not None:
+            self.assertEqual(entries[0][1]["timestamp"], "1690000000000")
 
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    from core.logging_setup import configure as _configure
+    _configure(level="INFO")
     unittest.main()

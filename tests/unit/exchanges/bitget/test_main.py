@@ -1,86 +1,76 @@
-# tests/unit/test_main.py
-"""Test del bootstrap main.py (ADR-0010).
+# tests/unit/exchanges/bitget/test_main.py
+"""Test del bootstrap main.py (ADR-0010, A9).
 
-Coprono: parsing env, costruzione bucket, orchestrazione main() con mock
-delle risorse di rete. I signal handler reali non sono testati qui
-(richiedono `os.kill`, impattano il processo): sono coperti in A5.
+Coprono: costruzione bucket, orchestrazione main() con mock delle risorse
+di rete, injection di Settings, flag configure_logging, smoke test signal.
+
+I signal handler reali non sono testati qui (richiedono `os.kill`, impattano
+il processo): il path `install_signal_handlers=True` è verificato come smoke
+test (add_signal_handler chiamato 2 volte su loop mockato); la propagazione
+dei segnali è in A5.
+
+Nota: la stampa su stderr del ValidationError nel blocco __main__ non è
+testata qui (il blocco gira solo con `python -m exchanges.bitget.main`).
+Il contratto "main() propaga ValidationError" è coperto.
 """
 import asyncio
 import logging
 import os
 import unittest
+from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from pydantic import ValidationError
+
+from core.config import (
+    BitgetSettings,
+    CoreSettings,
+    QueueSettings,
+    RateLimitSettings,
+    RedisSettings,
+    Settings,
+    Timeframe,
+    InstType,
+    load_settings as real_load_settings,
+)
+
 import exchanges.bitget.main as main_module
+
 MAIN_MODULE = "exchanges.bitget.main"
 
 logger = logging.getLogger(__name__)
 
 
 # =============================================================================
-# Funzioni pure: parsing env
+# Helper
 # =============================================================================
 
-class TestEnvParsers(unittest.TestCase):
-
-    def test_env_bool_true(self) -> None:
-        for v in ("1", "true", "TRUE", "yes", "on", "True"):
-            with patch.dict(os.environ, {"X": v}):
-                self.assertTrue(main_module._env_bool("X"), f"valore: {v!r}")
-
-    def test_env_bool_false(self) -> None:
-        for v in ("0", "false", "no", "off", "", "anything"):
-            with patch.dict(os.environ, {"X": v}):
-                self.assertFalse(main_module._env_bool("X"), f"valore: {v!r}")
-
-    def test_env_bool_missing_uses_default(self) -> None:
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertFalse(main_module._env_bool("MISSING"))
-            self.assertTrue(main_module._env_bool("MISSING", default=True))
-
-    def test_env_int_valid(self) -> None:
-        with patch.dict(os.environ, {"X": "42"}):
-            self.assertEqual(main_module._env_int("X", 0), 42)
-
-    def test_env_int_invalid_falls_back(self) -> None:
-        with patch.dict(os.environ, {"X": "not-a-number"}):
-            self.assertEqual(main_module._env_int("X", 7), 7)
-
-    def test_env_float_valid(self) -> None:
-        with patch.dict(os.environ, {"X": "0.85"}):
-            self.assertAlmostEqual(main_module._env_float("X", 1.0), 0.85, places=3)
-
-    def test_env_float_invalid_falls_back(self) -> None:
-        with patch.dict(os.environ, {"X": "nan-ish"}):
-            self.assertEqual(main_module._env_float("X", 0.8), 0.8)
+def _make_settings(
+    *,
+    symbol: str = "BTCUSDT",
+    timeframe: Timeframe = "1m",
+    inst_type: InstType = "SPOT",
+    expected_workers: int = 1,
+    demo: bool = False,
+    queue_maxsize: int = 2000,
+    put_timeout: float = 30.0,
+) -> Settings:
+    """Costruisce uno Settings valido per i test (tutti i campi required)."""
+    return Settings(
+        core=CoreSettings(
+            symbol=symbol,
+            timeframe=timeframe,
+            inst_type=inst_type,
+        ),
+        redis=RedisSettings(),
+        bitget=BitgetSettings(demo=demo),
+        rate_limit=RateLimitSettings(expected_workers=expected_workers),
+        queue=QueueSettings(queue_maxsize=queue_maxsize, put_timeout=put_timeout),
+    )
 
 
-# =============================================================================
-# Funzioni pure: costruzione bucket
-# =============================================================================
-
-class TestBuildBitgetBuckets(unittest.TestCase):
-
-    def test_global_bucket_present(self) -> None:
-        buckets = main_module._build_bitget_buckets()
-        self.assertIn("public_ip", buckets)
-        self.assertEqual(buckets["public_ip"], (6000, 60_000))
-
-    def test_endpoint_buckets_present(self) -> None:
-        buckets = main_module._build_bitget_buckets()
-        # Match con _ENDPOINT_BUCKETS di bitget_rest
-        from exchanges.bitget.bitget_rest import _ENDPOINT_BUCKETS
-        for name, limit in _ENDPOINT_BUCKETS.values():
-            self.assertIn(name, buckets)
-            self.assertEqual(buckets[name], (limit, 1_000))
-
-
-# =============================================================================
-# main() con mock: orchestrazione e cleanup
-# =============================================================================
-
-def _make_mocks():
-    """Prepara i mock per main(): Redis, rate limiter, REST, WS, worker."""
+def _make_mocks() -> tuple[AsyncMock, AsyncMock, AsyncMock, AsyncMock]:
+    """Mock per Redis, REST, WS, worker."""
     mock_redis = AsyncMock()
     mock_redis.aclose = AsyncMock()
 
@@ -96,27 +86,134 @@ def _make_mocks():
     return mock_redis, mock_rest, mock_ws, mock_worker
 
 
+def _patch_network(mock_redis, mock_rest, mock_ws, mock_worker) -> ExitStack:
+    """Patcha le risorse di rete (Redis, rate limiter, REST, WS, worker).
+
+    Ritorna l'ExitStack: usarlo come `with _patch_network(...): ...`
+    """
+    stack = ExitStack()
+    stack.enter_context(
+        patch(f"{MAIN_MODULE}.redis.Redis", return_value=mock_redis)
+    )
+    stack.enter_context(
+        patch(
+            f"{MAIN_MODULE}.build_resilient_sliding_window_manager",
+            return_value=MagicMock(),
+        )
+    )
+    stack.enter_context(
+        patch(f"{MAIN_MODULE}.BitgetRestClient", return_value=mock_rest)
+    )
+    stack.enter_context(
+        patch(f"{MAIN_MODULE}.BitgetWsClient", return_value=mock_ws)
+    )
+    stack.enter_context(
+        patch(f"{MAIN_MODULE}.BitgetIngestionWorker", return_value=mock_worker)
+    )
+    return stack
+
+
+# =============================================================================
+# Funzioni pure: costruzione bucket
+# =============================================================================
+
+class TestBuildBitgetBuckets(unittest.TestCase):
+
+    def test_global_bucket_present(self) -> None:
+        buckets = main_module._build_bitget_buckets()
+        self.assertIn("public_ip", buckets)
+        self.assertEqual(buckets["public_ip"], (6000, 60_000))
+
+    def test_endpoint_buckets_present(self) -> None:
+        buckets = main_module._build_bitget_buckets()
+        from exchanges.bitget.bitget_rest import _ENDPOINT_BUCKETS
+        for name, limit in _ENDPOINT_BUCKETS.values():
+            self.assertIn(name, buckets)
+            self.assertEqual(buckets[name], (limit, 1_000))
+
+
+# =============================================================================
+# _run_until_stopped: unit test diretto
+# =============================================================================
+
+class TestRunUntilStopped(unittest.IsolatedAsyncioTestCase):
+
+    async def test_worker_returns_cleanly_returns_0(self) -> None:
+        mock_worker = AsyncMock()
+        mock_worker.run = AsyncMock(return_value=None)
+        stop_event = asyncio.Event()
+
+        exit_code = await main_module._run_until_stopped(
+            mock_worker, stop_event, timeout=1.0,
+        )
+        self.assertEqual(exit_code, 0)
+
+    async def test_worker_exception_returns_1(self) -> None:
+        mock_worker = AsyncMock()
+        mock_worker.run = AsyncMock(side_effect=RuntimeError("boom"))
+        stop_event = asyncio.Event()
+
+        exit_code = await main_module._run_until_stopped(
+            mock_worker, stop_event, timeout=1.0,
+        )
+        self.assertEqual(exit_code, 1)
+
+    async def test_stop_event_set_shutdown_clean(self) -> None:
+        mock_worker = AsyncMock()
+
+        async def quick_run():
+            await asyncio.sleep(0.01)
+
+        mock_worker.run = quick_run
+        stop_event = asyncio.Event()
+
+        async def trigger_stop() -> None:
+            await asyncio.sleep(0.02)
+            stop_event.set()
+
+        asyncio.create_task(trigger_stop())
+        exit_code = await main_module._run_until_stopped(
+            mock_worker, stop_event, timeout=1.0,
+        )
+        self.assertEqual(exit_code, 0)
+
+    async def test_shutdown_timeout_returns_1(self) -> None:
+        mock_worker = AsyncMock()
+
+        async def hanging() -> None:
+            await asyncio.sleep(60)
+
+        mock_worker.run = hanging
+        stop_event = asyncio.Event()
+
+        async def trigger_stop() -> None:
+            await asyncio.sleep(0.02)
+            stop_event.set()
+
+        asyncio.create_task(trigger_stop())
+        exit_code = await main_module._run_until_stopped(
+            mock_worker, stop_event, timeout=0.1,
+        )
+        self.assertEqual(exit_code, 1)
+
+
+# =============================================================================
+# main(): orchestrazione, injection, cleanup
+# =============================================================================
+
 class TestMainOrchestration(unittest.IsolatedAsyncioTestCase):
 
-    async def asyncSetUp(self) -> None:
-        # Silenzia logging.basicConfig per non inquinare l'output del test
-        self._log_patcher = patch(f"{MAIN_MODULE}.logging.basicConfig")
-        self._log_patcher.start()
-
-    async def asyncTearDown(self) -> None:
-        self._log_patcher.stop()
-
-    async def test_happy_path_returns_0_and_cleans_up(self) -> None:
-        """Worker.run() ritorna → exit 0, cleanup chiamato nell'ordine corretto."""
+    async def test_happy_path_with_settings_injected_returns_0(self) -> None:
+        """settings iniettato → worker eseguito, cleanup in ordine, exit 0."""
+        settings = _make_settings()
         mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
 
-        with patch.dict(os.environ, {"RATE_LIMIT_EXPECTED_WORKERS": "1"}), \
-             patch(f"{MAIN_MODULE}.redis.Redis", return_value=mock_redis), \
-             patch(f"{MAIN_MODULE}.build_resilient_manager", return_value=MagicMock()), \
-             patch(f"{MAIN_MODULE}.BitgetRestClient", return_value=mock_rest), \
-             patch(f"{MAIN_MODULE}.BitgetWsClient", return_value=mock_ws), \
-             patch(f"{MAIN_MODULE}.BitgetIngestionWorker", return_value=mock_worker):
-            exit_code = await main_module.main(install_signal_handlers=False)
+        with _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            exit_code = await main_module.main(
+                settings=settings,
+                install_signal_handlers=False,
+                configure_logging=False,
+            )
 
         self.assertEqual(exit_code, 0)
         mock_worker.run.assert_awaited_once()
@@ -124,18 +221,69 @@ class TestMainOrchestration(unittest.IsolatedAsyncioTestCase):
         mock_rest.close.assert_awaited_once()
         mock_redis.aclose.assert_awaited_once()
 
+    async def test_settings_none_calls_load_settings(self) -> None:
+        """settings=None → load_settings() chiamato, worker eseguito."""
+        settings = _make_settings()
+        mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
+
+        with patch(
+            f"{MAIN_MODULE}.load_settings", return_value=settings
+        ) as mock_load, _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            exit_code = await main_module.main(
+                install_signal_handlers=False,
+                configure_logging=False,
+            )
+
+        mock_load.assert_called_once()
+        self.assertEqual(exit_code, 0)
+
+    async def test_settings_injected_does_not_call_load_settings(self) -> None:
+        """settings iniettato → load_settings() NON chiamato."""
+        settings = _make_settings()
+        mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
+
+        with patch(f"{MAIN_MODULE}.load_settings") as mock_load, \
+             _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            await main_module.main(
+                settings=settings,
+                install_signal_handlers=False,
+                configure_logging=False,
+            )
+
+        mock_load.assert_not_called()
+
+    async def test_invalid_config_raises_validation_error(self) -> None:
+        """load_settings() solleva ValidationError → propaga, nessuna risorsa creata.
+
+        Il messaggio utente è gestito nel blocco __main__ del modulo.
+        """
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValidationError) as ctx:
+                real_load_settings(_env_file=None)
+            real_error = ctx.exception
+
+        with patch(f"{MAIN_MODULE}.load_settings", side_effect=real_error), \
+             patch(f"{MAIN_MODULE}.redis.Redis") as mock_redis_cls:
+            with self.assertRaises(ValidationError):
+                await main_module.main(
+                    install_signal_handlers=False,
+                    configure_logging=False,
+                )
+
+        mock_redis_cls.assert_not_called()
+
     async def test_worker_exception_returns_1_and_cleans_up(self) -> None:
-        """Worker.run() solleva → exit 1, cleanup comunque eseguito."""
+        """worker.run() solleva → exit 1, cleanup eseguito."""
+        settings = _make_settings()
         mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
         mock_worker.run = AsyncMock(side_effect=RuntimeError("boom"))
 
-        with patch.dict(os.environ, {"RATE_LIMIT_EXPECTED_WORKERS": "1"}), \
-             patch(f"{MAIN_MODULE}.redis.Redis", return_value=mock_redis), \
-             patch(f"{MAIN_MODULE}.build_resilient_manager", return_value=MagicMock()), \
-             patch(f"{MAIN_MODULE}.BitgetRestClient", return_value=mock_rest), \
-             patch(f"{MAIN_MODULE}.BitgetWsClient", return_value=mock_ws), \
-             patch(f"{MAIN_MODULE}.BitgetIngestionWorker", return_value=mock_worker):
-            exit_code = await main_module.main(install_signal_handlers=False)
+        with _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            exit_code = await main_module.main(
+                settings=settings,
+                install_signal_handlers=False,
+                configure_logging=False,
+            )
 
         self.assertEqual(exit_code, 1)
         mock_ws.stop.assert_awaited_once()
@@ -143,11 +291,11 @@ class TestMainOrchestration(unittest.IsolatedAsyncioTestCase):
         mock_redis.aclose.assert_awaited_once()
 
     async def test_worker_shutdown_timeout_returns_1(self) -> None:
-        """Worker.run() non risponde a stop_event → shutdown timeout → exit 1."""
+        """worker.run() ignora stop_event → shutdown timeout → exit 1."""
+        settings = _make_settings()
         mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
 
-        async def hanging_run():
-            # Ignora stop_event: continua a girare oltre il timeout di shutdown
+        async def hanging_run() -> None:
             await asyncio.sleep(60)
 
         mock_worker.run = hanging_run
@@ -156,53 +304,120 @@ class TestMainOrchestration(unittest.IsolatedAsyncioTestCase):
         async def trigger_stop() -> None:
             await asyncio.sleep(0.02)
             stop.set()
+
         asyncio.create_task(trigger_stop())
 
-        with patch.dict(os.environ, {"RATE_LIMIT_EXPECTED_WORKERS": "1"}), \
-             patch(f"{MAIN_MODULE}.SHUTDOWN_TIMEOUT_SEC", 0.1), \
-             patch(f"{MAIN_MODULE}.redis.Redis", return_value=mock_redis), \
-             patch(f"{MAIN_MODULE}.build_resilient_manager", return_value=MagicMock()), \
-             patch(f"{MAIN_MODULE}.BitgetRestClient", return_value=mock_rest), \
-             patch(f"{MAIN_MODULE}.BitgetWsClient", return_value=mock_ws), \
-             patch(f"{MAIN_MODULE}.BitgetIngestionWorker", return_value=mock_worker):
+        with _patch_network(mock_redis, mock_rest, mock_ws, mock_worker), \
+             patch(f"{MAIN_MODULE}.SHUTDOWN_TIMEOUT_SEC", 0.1):
             exit_code = await main_module.main(
-                stop_event=stop, install_signal_handlers=False,
+                settings=settings,
+                stop_event=stop,
+                install_signal_handlers=False,
+                configure_logging=False,
             )
 
         self.assertEqual(exit_code, 1)
         mock_redis.aclose.assert_awaited_once()
 
-    async def test_missing_expected_workers_returns_1_no_resources(self) -> None:
-        """RATE_LIMIT_EXPECTED_WORKERS assente → exit 1 senza creare risorse."""
-        with patch.dict(os.environ, {}, clear=True), \
-             patch(f"{MAIN_MODULE}.redis.Redis") as mock_redis_cls:
-            exit_code = await main_module.main(install_signal_handlers=False)
-
-        self.assertEqual(exit_code, 1)
-        mock_redis_cls.assert_not_called()
-
     async def test_cleanup_continues_on_ws_stop_failure(self) -> None:
-        """Se ws.stop() fallisce, Redis e REST vengono comunque chiusi."""
+        """Se ws.stop() fallisce, REST e Redis vengono comunque chiusi."""
+        settings = _make_settings()
         mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
         mock_ws.stop = AsyncMock(side_effect=RuntimeError("ws close boom"))
 
-        with patch.dict(os.environ, {"RATE_LIMIT_EXPECTED_WORKERS": "1"}), \
-             patch(f"{MAIN_MODULE}.redis.Redis", return_value=mock_redis), \
-             patch(f"{MAIN_MODULE}.build_resilient_manager", return_value=MagicMock()), \
-             patch(f"{MAIN_MODULE}.BitgetRestClient", return_value=mock_rest), \
-             patch(f"{MAIN_MODULE}.BitgetWsClient", return_value=mock_ws), \
-             patch(f"{MAIN_MODULE}.BitgetIngestionWorker", return_value=mock_worker):
-            exit_code = await main_module.main(install_signal_handlers=False)
+        with _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            exit_code = await main_module.main(
+                settings=settings,
+                install_signal_handlers=False,
+                configure_logging=False,
+            )
 
-        # Exit 0: il worker è terminato normalmente, il cleanup ha fallito ma è stato loggato
         self.assertEqual(exit_code, 0)
         mock_rest.close.assert_awaited_once()
         mock_redis.aclose.assert_awaited_once()
 
+    async def test_stop_event_none_creates_event(self) -> None:
+        """stop_event=None → main crea il proprio Event (smoke)."""
+        settings = _make_settings()
+        mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
+
+        with _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            exit_code = await main_module.main(
+                settings=settings,
+                install_signal_handlers=False,
+                configure_logging=False,
+            )
+
+        self.assertEqual(exit_code, 0)
+
+
+# =============================================================================
+# configure_logging flag
+# =============================================================================
+
+class TestConfigureLoggingFlag(unittest.IsolatedAsyncioTestCase):
+
+    async def test_configure_logging_true_calls_configure(self) -> None:
+        """configure_logging=True → configure() con log_level e log_json."""
+        settings = _make_settings()
+        mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
+
+        with patch(f"{MAIN_MODULE}.configure") as mock_configure, \
+             _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            await main_module.main(
+                settings=settings,
+                install_signal_handlers=False,
+                configure_logging=True,
+            )
+
+        mock_configure.assert_called_once_with(
+            level=settings.core.log_level,
+            json_format=settings.core.log_json,
+        )
+
+    async def test_configure_logging_false_skips_configure(self) -> None:
+        """configure_logging=False → configure() NON chiamato."""
+        settings = _make_settings()
+        mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
+
+        with patch(f"{MAIN_MODULE}.configure") as mock_configure, \
+             _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            await main_module.main(
+                settings=settings,
+                install_signal_handlers=False,
+                configure_logging=False,
+            )
+
+        mock_configure.assert_not_called()
+
+
+# =============================================================================
+# install_signal_handlers flag (smoke test)
+# =============================================================================
+
+class TestSignalHandlersFlag(unittest.IsolatedAsyncioTestCase):
+
+    async def test_install_signal_handlers_true_installs_two(self) -> None:
+        """install_signal_handlers=True → add_signal_handler 2 volte (SIGTERM, SIGINT)."""
+        settings = _make_settings()
+        mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
+
+        loop = asyncio.get_running_loop()
+        mock_add = MagicMock()
+
+        with patch.object(loop, "add_signal_handler", mock_add), \
+             _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            exit_code = await main_module.main(
+                settings=settings,
+                install_signal_handlers=True,
+                configure_logging=False,
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(mock_add.call_count, 2)
+
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    from core.logging_setup import configure as _configure
+    _configure(level="INFO")
     unittest.main()
