@@ -54,6 +54,7 @@ def _make_settings(
     demo: bool = False,
     queue_maxsize: int = 2000,
     put_timeout: float = 30.0,
+    health_port : int = 1,
 ) -> Settings:
     """Costruisce uno Settings valido per i test (tutti i campi required)."""
     return Settings(
@@ -61,6 +62,7 @@ def _make_settings(
             symbol=symbol,
             timeframe=timeframe,
             inst_type=inst_type,
+            health_port=health_port,
         ),
         redis=RedisSettings(),
         bitget=BitgetSettings(demo=demo),
@@ -375,6 +377,25 @@ class TestConfigureLoggingFlag(unittest.IsolatedAsyncioTestCase):
             json_format=settings.core.log_json,
         )
 
+    def test_health_port_range(self) -> None:
+        """0 è valido (porta effimera), -1 e 65536 no."""
+        # 0 valido
+        with patch.dict(os.environ, {
+            "RATE_LIMIT_EXPECTED_WORKERS": "1",
+            "HEALTH_PORT": "1",
+        }, clear=True):
+            s = real_load_settings(_env_file=None)
+        self.assertEqual(s.core.health_port, 1)
+
+        # -1 e 65536 invalidi
+        for bad in ("-1", "65536"):
+            with patch.dict(os.environ, {
+                "RATE_LIMIT_EXPECTED_WORKERS": "1",
+                "HEALTH_PORT": bad,
+            }, clear=True):
+                with self.assertRaises(ValidationError, msg=f"health_port={bad}"):
+                    real_load_settings(_env_file=None)
+
     async def test_configure_logging_false_skips_configure(self) -> None:
         """configure_logging=False → configure() NON chiamato."""
         settings = _make_settings()
@@ -415,6 +436,59 @@ class TestSignalHandlersFlag(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(mock_add.call_count, 2)
+
+
+class TestHealthServerWiring(unittest.IsolatedAsyncioTestCase):
+    """Test che HealthServer sia creato con check_fn=worker.is_healthy e usato come CM."""
+
+    async def test_health_server_created_with_worker_check_fn(self) -> None:
+        settings = _make_settings()
+        mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
+        mock_worker.is_healthy = MagicMock()
+
+        # Mock HealthServer come context manager
+        mock_hs = AsyncMock()
+        mock_hs.__aenter__ = AsyncMock(return_value=mock_hs)
+        mock_hs.__aexit__ = AsyncMock(return_value=None)
+
+        with patch(f"{MAIN_MODULE}.HealthServer", return_value=mock_hs) as mock_hs_cls, \
+             _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            exit_code = await main_module.main(
+                settings=settings,
+                install_signal_handlers=False,
+                configure_logging=False,
+            )
+
+        self.assertEqual(exit_code, 0)
+        mock_hs_cls.assert_called_once_with(
+            port=settings.core.health_port,
+            check_fn=mock_worker.is_healthy,
+        )
+        mock_hs.__aenter__.assert_awaited_once()
+        mock_hs.__aexit__.assert_awaited_once()
+
+    async def test_health_server_stopped_on_worker_exception(self) -> None:
+        """Anche se worker.run() solleva, HealthServer viene fermato (__aexit__)."""
+        settings = _make_settings()
+        mock_redis, mock_rest, mock_ws, mock_worker = _make_mocks()
+        mock_worker.run = AsyncMock(side_effect=RuntimeError("boom"))
+        mock_worker.is_healthy = MagicMock()
+
+        mock_hs = AsyncMock()
+        mock_hs.__aenter__ = AsyncMock(return_value=mock_hs)
+        mock_hs.__aexit__ = AsyncMock(return_value=None)
+
+        with patch(f"{MAIN_MODULE}.HealthServer", return_value=mock_hs), \
+             _patch_network(mock_redis, mock_rest, mock_ws, mock_worker):
+            exit_code = await main_module.main(
+                settings=settings,
+                install_signal_handlers=False,
+                configure_logging=False,
+            )
+
+        self.assertEqual(exit_code, 1)
+        # __aexit__ chiamato anche sul path di errore
+        mock_hs.__aexit__.assert_awaited_once()
 
 
 if __name__ == "__main__":

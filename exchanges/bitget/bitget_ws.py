@@ -608,4 +608,11 @@ class BitgetWsClient:
         for req in reqs:
             self.subscriptions.pop(req, None)
 
-# TO DO: in ingestion con v3 quote_index è sempre 6, meglio usare v3 per questo motivo. In v2 invece è 6 per futures e 7 per spot.
+    @property
+    def is_connected(self) -> bool:
+        """Indica se il client WebSocket è attualmente connesso al server Bitget.
+
+        Returns:
+            bool: True se connesso, False altrimenti.
+        """
+        return self._client.is_connected

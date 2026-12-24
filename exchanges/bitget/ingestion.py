@@ -326,3 +326,18 @@ class BitgetIngestionWorker(BaseIngestionWorker):
                 name=f"{self.symbol}:{self.timeframe}:flush",
             )
         ]
+
+    # ------------------------------------------------------------------
+    # Health check
+    # ------------------------------------------------------------------
+    
+    def _health_details(self) -> dict[str, Any]:
+        details = super()._health_details()  # base: warmup_done, last_saved_age_sec, counters
+        ws = self.ws_client
+        if ws is not None and hasattr(ws, "is_connected"):
+            details["ws_connected"] = ws.is_connected
+        rest = self.rest_client
+        if rest is not None:
+            details["cb_api"] = rest.http.cb_state
+            details["clock_offset_ms"] = rest.clock_offset_ms
+        return details

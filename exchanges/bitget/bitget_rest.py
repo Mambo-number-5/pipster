@@ -12,7 +12,7 @@ from typing import Any, Callable, Awaitable, Dict, Optional
 import redis.asyncio as redis
 
 from core.exceptions import NonRetriableHttpError, RetryableWithDelay
-from core.http_client import AsyncHttpClient, RateLimitError
+from core.http_client import AsyncHttpClient
 from core.rate_limiter import SlidingWindowManager, ResilientRateLimiter
 
 logger = logging.getLogger(__name__)
@@ -202,7 +202,11 @@ class BitgetRestClient:
         secret_key: str = "",
         passphrase: str = "",
         demo: bool = False,
-        rate_limiter: Optional[ResilientRateLimiter] = None,):
+        rate_limiter: Optional[ResilientRateLimiter] = None,
+        *,
+        cb_failure_threshold: int = 3,
+        cb_open_sec: float = 30.0,
+        cb_enabled: bool = True,):
         """Inizializza il client REST Bitget.
 
         Args:
@@ -211,12 +215,17 @@ class BitgetRestClient:
             passphrase: Passphrase di sicurezza.
             demo: Attiva la modalità demo/testnet se True.
             rate_limiter: Gestore dei rate limit (opzionale).
+            cb_failure_threshold: Soglia di fallimenti per attivare il circuit breaker.
+            cb_open_sec: Tempo in secondi per cui il circuit breaker rimane aperto.
+            cb_enabled: Se True, abilita il circuit breaker.
         """
         self.api_key = api_key
         self.secret_key = secret_key
         self.passphrase = passphrase
         self.demo = demo
-        self.http = AsyncHttpClient()
+        self.http = AsyncHttpClient(cb_failure_threshold=cb_failure_threshold,
+                                    cb_open_sec=cb_open_sec,
+                                    cb_enabled=cb_enabled)
         self._rate_limiter = rate_limiter
         self._clock = _BitgetClockSync()
 
@@ -354,6 +363,11 @@ class BitgetRestClient:
         """
         res = await self._fetch_time_payload()
         return int(res["data"]["serverTime"])
+
+    @property
+    def clock_offset_ms(self) -> int:
+        """Offset (ms) tra clock locale e server Bitget. Drift → errori 40008."""
+        return self._clock.offset_ms
 
     # ------------------------------------------------------------------
     # Parsing e gestione errori business
@@ -509,7 +523,7 @@ class BitgetRestClient:
 
             elif body_str != "":
                 headers = {"Content-Type": "application/json"}
-            
+
             else:
                 headers: Dict[str, str] = {}
 

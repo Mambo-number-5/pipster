@@ -13,7 +13,7 @@ import json
 import logging
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from typing import cast
 
 from core.models import Candle
@@ -399,6 +399,34 @@ class TestListenWebsocketStream(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BackpressureTimeout):
             await w._on_ws_message("overflow")
 
+class TestBitgetHealthDetails(unittest.TestCase):
+    """Test di BitgetIngestionWorker._health_details() (A8).
+
+    Verifica che ws_connected sia esposto nei dettagli health quando il
+    ws_client ha la property `is_connected`. _make_worker è keyword-only
+    e ritorna (worker, rest, ws, redis).
+    """
+
+    def _make_worker_with_ws(self, connected: bool = True):
+        """Crea worker con ws_client mockato (is_connected=connected)."""
+        mock_ws = MagicMock()
+        mock_ws.is_connected = connected
+        worker, _, _, _ = _make_worker(ws=mock_ws)
+        return worker, mock_ws
+
+    def test_ws_connected_true(self) -> None:
+        worker, _ = self._make_worker_with_ws(connected=True)
+        self.assertEqual(worker._health_details(), {"ws_connected": True})
+
+    def test_ws_connected_false(self) -> None:
+        worker, _ = self._make_worker_with_ws(connected=False)
+        self.assertEqual(worker._health_details(), {"ws_connected": False})
+
+    def test_ws_client_missing_returns_empty(self) -> None:
+        """FakeWsClient non ha is_connected → _health_details ritorna {}."""
+        # ws=None → _make_worker crea FakeWsClient (nessuna is_connected)
+        worker, _, _, _ = _make_worker()
+        self.assertEqual(worker._health_details(), {})
 
 if __name__ == "__main__":
     from core.logging_setup import configure as _configure

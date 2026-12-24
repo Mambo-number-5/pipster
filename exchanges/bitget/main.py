@@ -22,6 +22,7 @@ from redis.backoff import NoBackoff
 
 from core.config import Settings, load_settings
 from core.logging_setup import configure
+from core.health import HealthServer, LoopLagMonitor, HealthStatus
 from core.rate_limiter import build_resilient_sliding_window_manager
 from exchanges.bitget.bitget_rest import BitgetRestClient, _ENDPOINT_BUCKETS
 from exchanges.bitget.bitget_ws import BitgetWsClient
@@ -165,6 +166,9 @@ async def main(
         passphrase=settings.bitget.passphrase.get_secret_value(),
         demo=settings.bitget.demo,
         rate_limiter=rate_limiter,
+        cb_failure_threshold=settings.core.cb_failure_threshold,
+        cb_open_sec=settings.core.cb_open_sec,
+        cb_enabled=settings.core.cb_enabled,
     )
 
     async def _before_send(payload: dict) -> dict:
@@ -191,10 +195,29 @@ async def main(
         put_timeout=settings.queue.put_timeout,
     )
 
+    loop_lag = LoopLagMonitor(interval_sec=2.5)
+
+    def _health_check() -> HealthStatus:
+        """Composizione: status worker + metriche di loop lag (non nel worker)."""
+        base = worker.is_healthy()
+        details = dict(base.details)
+        details.update(loop_lag.metrics_lag_ms)
+        return HealthStatus(state=base.state, details=details)
+
+
+    # Health server HTTP (A8). Espone /health e /status sulla porta configurata.
+    # Startato PRIMA di _run_until_stopped: durante il warmup il check_fn
+    # è già interrogabile (qsize=0 → healthy).
+    health_server = HealthServer(
+        port=settings.core.health_port,
+        check_fn=_health_check,
+    )
+
     # --- Esecuzione con shutdown coordinato ---
     exit_code = 0
     try:
-        exit_code = await _run_until_stopped(worker, stop_event, SHUTDOWN_TIMEOUT_SEC)
+        async with health_server:
+            exit_code = await _run_until_stopped(worker, stop_event, SHUTDOWN_TIMEOUT_SEC)
     except asyncio.CancelledError:
         logger.info("Main cancellato durante l'esecuzione")
     except Exception:
