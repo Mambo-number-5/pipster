@@ -148,6 +148,15 @@ class TestRangeValidation(unittest.TestCase):
                 with self.assertRaises(ValidationError, msg=key):
                     load_settings(_env_file=None)
 
+    def test_health_port_range(self):
+        for bad in ("0", "65536"):
+            with patch.dict(os.environ, {
+                "RATE_LIMIT_EXPECTED_WORKERS": "1",
+                "HEALTH_PORT": bad,
+            }, clear=True):
+                with self.assertRaises(ValidationError, msg=f"health_port={bad}"):
+                    load_settings(_env_file=None)
+
 
 # --------------------------------------------------------------------------
 # Literal e pattern

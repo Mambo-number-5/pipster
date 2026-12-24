@@ -11,20 +11,18 @@ import time
 import uuid
 import redis.asyncio as redis
 from collections import deque
-from typing import cast, TypeVar, Protocol, Generic, Awaitable
+from typing import cast, Protocol, Awaitable, Any
 import logging
 import random
 
-T_co = TypeVar("T_co", covariant=True)
-T = TypeVar("T")
 
-class RateLimiterProtocol(Protocol[T_co]):
+class RateLimiterProtocol[T](Protocol):
     """Protocollo strutturale per rate limiter asincroni compatibili con `ResilientRateLimiter`.
 
-    Qualsiasi classe che esponga un metodo asincrono `acquire` con tipo di ritorno `T_co`
+    Qualsiasi classe che esponga un metodo asincrono `acquire` con tipo di ritorno `T`
     soddisfa questo protocollo senza necessità di ereditarietà esplicita.
     """
-    async def acquire(self, *args, **kwargs) -> T_co:
+    async def acquire(self, *args, **kwargs) -> T:
         """Acquisisce uno o più permessi dal rate limiter, attendendo se necessario.
 
         Args:
@@ -32,7 +30,7 @@ class RateLimiterProtocol(Protocol[T_co]):
             **kwargs (Any): Argomenti nominali specifici dell'implementazione.
 
         Returns:
-            T_co: Stato residuo restituito dopo l'acquisizione (es. token o slot rimanenti).
+            T: Stato residuo restituito dopo l'acquisizione (es. token o slot rimanenti).
         """
         ...
     async def ping(self) -> bool | None:
@@ -43,7 +41,7 @@ class RateLimiterProtocol(Protocol[T_co]):
                 `None` per le implementazioni locali prive di connettività esterna.
         """
         ...
-    async def peek(self, *args, **kwargs) -> T_co:
+    async def peek(self, *args, **kwargs) -> T:
         """Restituisce la capacità residua stimata senza consumare quote né alterare TTL.
 
         Args:
@@ -51,7 +49,7 @@ class RateLimiterProtocol(Protocol[T_co]):
             **kwargs (Any): Argomenti nominali specifici dell'implementazione.
 
         Returns:
-            T_co: Stato corrente residuo (es. token o slot ancora disponibili).
+            T: Stato corrente residuo (es. token o slot ancora disponibili).
         """
         ...
 
@@ -1159,7 +1157,7 @@ class LocalTokenBucket:
         """Token residui dopo l'ultimo commit. Solo per introspezione."""
         return self._tokens
 
-class ResilientRateLimiter(Generic[T]):
+class ResilientRateLimiter[T]:
     """Wrapper di composizione per il rate limiting con pattern Circuit Breaker integrato.
 
     Instrada le richieste primariamente verso il rate limiter distribuito (`primary`).
@@ -1277,7 +1275,7 @@ class ResilientRateLimiter(Generic[T]):
                  self.cooldown_sec, e)
                 self._degraded_until = time.monotonic() + self.cooldown_sec
                 return await self.fallback.acquire(*args, **kwargs)
-            
+
             # successo: chiudo il circuito
             else:
                 logger.info("Rate limiter: primary recuperato, circuito chiuso.")
@@ -1294,6 +1292,28 @@ class ResilientRateLimiter(Generic[T]):
                 self.cooldown_sec, e,)
             self._degraded_until = time.monotonic() + self.cooldown_sec
             return await self.fallback.acquire(*args, **kwargs)
+
+    @property
+    def cb_state(self) -> dict[str, Any]:
+        """Snapshot del CB rate limiter (semantica fallback).
+
+        Returns:
+            {"state": "closed"|"degraded"|"probing",
+             "degraded_remaining_sec": float}
+        """
+        now = time.monotonic()
+        degraded_reamining_sec: float = 0.0
+        if self._degraded_until > now:
+            state = "degraded"
+            degraded_reamining_sec = round(self._degraded_until - now, 1)
+        elif self._degraded_until > 0:
+            state = "probing"
+        else:
+            state = "closed"
+        return {
+            "state": state,
+            "degraded_remaining_sec": degraded_reamining_sec,
+        }
 
 # factory functions
 

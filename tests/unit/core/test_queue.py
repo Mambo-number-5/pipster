@@ -95,3 +95,11 @@ class TestBoundedMessageQueue(unittest.IsolatedAsyncioTestCase):
             await q.put(i)
         elapsed = (time.monotonic() - start) * 1000
         self.assertLess(elapsed, 10, f"100 put in {elapsed:.1f}ms, atteso <10ms")
+
+    async def test_qsize_and_maxsize(self):
+        q = BoundedMessageQueue[int](maxsize=5, put_timeout=1.0, name="test")
+        self.assertEqual(q.qsize, 0)
+        self.assertEqual(q.maxsize, 5)
+        await q.put(1)
+        await q.put(2)
+        self.assertEqual(q.qsize, 2)

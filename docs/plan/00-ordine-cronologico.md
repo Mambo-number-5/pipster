@@ -31,7 +31,7 @@
 | A5  | Debug end-to-end                                         | ✅    | A3, A4                              |
 | A6  | Graceful shutdown (SIGTERM/SIGINT)                       | ✅    | A5                                  |
 | A7  | Logging strutturato JSON                                 | ✅    | A9                                  |
-| A8  | Healthcheck container                                    | ⏭️    | A6                                  |
+| A8  | Healthcheck container                                    | ✅    | A6                                  |
 | A9  | Config centralizzata (pydantic-settings + logging setup) | ✅    | A3                                  |
 | A10 | Test unitari dei moduli nuovi                            | ♾️    | ogni modulo                         |
 | A11 | Test di integrazione end-to-end                          | ♾️    | ogni nuovo worker                   |
@@ -41,13 +41,9 @@
 | A15 | Worker per liquidations                                  | ⏸️    | A3, A4, A5                          |
 | A16 | WS: subscribe rifiutate/confermate                       | ⏸️    | A5                                  |
 | A17 | Batch push via Redis pipeline                            | ⏸️    | A14                                 |
-| A18 | Circuit breaker API Bitget                               | ⏸️    | A14, A1                             |
+| A18 | Circuit breaker API Bitget                               | ✅    | A14, A1                             |
 
-**Prossima azione:** A8 (healthcheck container).
-
-> Nota: numerazione A16-A18 nel piano dettagliato è in fase di riordino. Le
-> attività effettive sono: liquidations worker, WS subscribe errors, batch push,
-> circuit breaker API. Vedi `docs/plan/ingestion-mvp.md` per la mappatura.
+**Prossima azione:** Maturazione D2 (Git workflow).
 
 ## Fase B — MVP in produzione
 
@@ -100,9 +96,6 @@
 
 ## Note sull'ordine
 
-**D2 (CI/CD) in parallelo ad A:** non aspettare la fine della Fase A. Un workflow
-GitHub Actions che esegue `ruff`, `mypy`, `pytest` a ogni push previene regressioni
-durante lo sviluppo.
+**D2 (CI/CD) in parallelo ad A:** non aspettare la fine della Fase A. Un workflow GitHub Actions che esegue `ruff`, `mypy`, `pytest` a ogni push previene regressioni durante lo sviluppo.
 
-**D+ è opzionale:** non è una tappa obbligata. Va intrapresa solo se il carico o
-l'operatività la giustificano.
+**D+ è opzionale:** non è una tappa obbligata. Va intrapresa solo se il carico o l'operatività la giustificano.
