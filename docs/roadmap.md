@@ -15,16 +15,16 @@
 - [x] Debug end-to-end — A5
 - [x] Graceful shutdown (SIGTERM/SIGINT) — A6
 - [x] Logging strutturato JSON — A7
-- [ ] Healthcheck container — A8
+- [x] Healthcheck container — A8
 - [x] Config centralizzata (pydantic-settings) — A9
 - [x] Test unitari e di integrazione (continuo — tutti i moduli) — A10, A11
 - [x] ADR e README aggiornati — A12
 - [x] Contract test WS kline (D6 avviato)
 - [x] `HttpStatusError` nel transport (body accessibile al chiamante) — A14
 - [ ] Worker per liquidazioni — A15
-- [ ] WS: gestione subscribe rifiutate/confermate — A17
-- [ ] Batch push via Redis pipeline — A18
-- [ ] Circuit breaker API Bitget — A19
+- [ ] WS: gestione subscribe rifiutate/confermate — A16
+- [ ] Batch push via Redis pipeline — A17
+- [x] Circuit breaker API Bitget — A18
 
 ## Fase B — MVP in produzione
 

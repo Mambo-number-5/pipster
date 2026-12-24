@@ -210,7 +210,7 @@ Il payload è diverso dalle candele, senza timeframe né warm-up. Serve un worke
 - Stream `stream:liquidations:bitget`
 - Contract test WS già scritto (verifica il formato del payload)
 
-**Quando**: dopo A3+A4.2+A5 (ingestion candele funzionante in produzione demo).
+**Quando**: dopo A3+A4+A5 (ingestion candele funzionante in produzione demo).
 4-6 ore.
 
 **Nota architetturale**: valutare se `BaseIngestionWorker` e
@@ -380,6 +380,40 @@ Senza metriche, il monitoraggio è cieco. Prometheus è lo standard de facto per
 
 **Come implementarla:**  
 Usare `prometheus_client`: `Counter` per messaggi processati/errori/gap, `Gauge` per `qsize` e `remaining` dei bucket, `Histogram` per latenza di `push_to_redis`. Esporre su endpoint HTTP `/metrics` con `start_http_server`. Configurare Prometheus per lo scrape.
+
+**Metriche da esporre (da `/status` a Prometheus):**
+
+Counter (monotone, per-symbol):
+
+- `pipster_candles_saved_total{symbol, timeframe}`
+- `pipster_candles_dropped_total{symbol, timeframe, reason}` (reason: "duplicate"|"out_of_order")
+- `pipster_gaps_detected_total{symbol, timeframe}`
+- `pipster_gap_candles_recovered_total{symbol, timeframe}`
+- `pipster_ws_reconnects_total{symbol}` (incrementato in `BitgetWsClient._on_reconnect`)
+- `pipster_cb_transitions_total{cb, from_state, to_state}` (cb: "http"|"rate_limiter")
+- `pipster_http_requests_total{endpoint, status_class}` (2xx, 4xx, 5xx)
+- `pipster_http_errors_total{endpoint, error_type}` (timeout, server_error, rate_limit, circuit_open)
+
+Gauge (istantaneo, per-symbol):
+
+- `pipster_queue_size{symbol, timeframe}`
+- `pipster_queue_ratio{symbol, timeframe}`
+- `pipster_warmup_done{symbol}` (0/1)
+- `pipster_ws_connected{symbol}` (0/1)
+- `pipster_cb_state{cb}` (0=closed, 1=half_open, 2=open)
+- `pipster_clock_offset_ms`
+- `pipster_event_loop_lag_ms`
+- `pipster_last_saved_age_sec{symbol, timeframe}`
+
+Histogram:
+
+- `pipster_http_request_duration_seconds{endpoint, method}` (bucket: 10ms, 50ms, 100ms, 500ms, 1s, 5s)
+- `pipster_push_to_redis_duration_seconds{symbol}` (bucket: 1ms, 5ms, 10ms, 50ms, 100ms)
+- `pipster_gap_fill_duration_seconds{symbol}` (bucket: 100ms, 1s, 5s, 30s, 2m)
+
+**Come**: `prometheus_client.start_http_server(port=9090)` in main (porta separata da `/health` 8080), o endpoint `/metrics` sullo stesso `web.Application` del `HealthServer` (consigliato: una porta, un server, meno firewall da aprire in K8s). Gli accessor (`worker._health_details()`, `cb_state`, etc.) sono già là: registrare i Counter come attributi del worker (non globali, per multi-simbolo C2) e aggiornarli negli stessi punti dove incrementano i contatori di `/status`.
+
+**Esempio**: `pipster_candles_saved_total` incrementa in `push_to_redis` (stesso punto dove incrementa `_candles_saved_total`). Il Counter `prometheus_client` è l'equivalente distribuito del contatore; il `/status` resta per l'umano.
 
 **Quando:**  
 Dopo C2, quando i volumi rendono il monitoring utile. 6-8 ore.

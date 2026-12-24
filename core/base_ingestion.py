@@ -6,7 +6,7 @@ resiliente dei flussi live tramite Redis Streams e Hash volatili.
 """
 
 from abc import ABC, abstractmethod
-from typing import Callable, cast, Awaitable
+from typing import Callable, cast, Awaitable, Any
 import logging
 import asyncio
 import time
@@ -16,6 +16,7 @@ from core.models import Candle
 from core.utils import timeframe_to_ms, retry_async
 from core.exceptions import FatalWorkerError, RedisUnavailableError
 from core.queue import BoundedMessageQueue
+from core.health import HealthStatus
 
 logger = logging.getLogger(__name__)
 
@@ -102,11 +103,75 @@ class BaseIngestionWorker(ABC):
             name=f"{self.symbol}:{self.timeframe}",
         )
 
-    async def _redis_call(self, coro_fn):
+        # Stati utili per la diagnostica (/status)
+        self._warmup_done: bool = False
+        self._started_at: float = time.monotonic()
+        self._candles_saved_total: int = 0
+        self._candles_dropped_total: int = 0
+        self._gaps_detected_total: int = 0
+        self._gap_filling_call: int = 0
+        self._gap_candles_recovered_total: int = 0
+
+    def is_healthy(self) -> HealthStatus:
+        """Stato di salute del worker per l'healthcheck HTTP (A8).
+
+        Check agnostico basato sulla coda bounded (ADR-0013): degraded se
+        la coda è >= 90% piena (backpressure imminente, put_timeout sta per
+        scattare), healthy altrimenti.
+
+        Il check "event loop alive" è implicito: se HealthServer risponde
+        HTTP, l'event loop sta ciclando. I dettagli exchange-specifici
+        (es. ws_connected) sono aggiunti via `_health_details()`.
+
+        Returns:
+            HealthStatus: stato con details arricchiti da `_health_details()`.
+        """
+        qsize = self._msg_queue.qsize
+        maxsize = self._msg_queue.maxsize
+        ratio = qsize / maxsize if maxsize > 0 else 0.0
+        details: dict[str, Any] = {
+            "queue_size": qsize,
+            "queue_maxsize": maxsize,
+            "queue_ratio": round(ratio, 3),
+            "warmup_done": self._warmup_done,
+            "last_saved_timestamp": self.last_saved_timestamp,
+        }
+        details.update(self._health_details())
+        if ratio >= 0.9:
+            return HealthStatus.degraded(**details)
+        return HealthStatus.healthy(**details)
+
+    def _health_details(self) -> dict[str, Any]:
+        """Hook per dettagli specifici di salute (default: warm up).
+
+        Override nelle sottoclassi per aggiungere dettagli come `ws_connected`.
+        Deve essere sincrono e veloce (no I/O bloccante). Eventuali eccezioni
+        sono catturate da HealthServer._safe_check e mappate a unhealthy, ma
+        l'hook non dovrebbe sollevare: un check di salute non deve mai far
+        crashare l'healthcheck.
+
+        Returns:
+            dict[str, Any]: dettagli da aggiungere al payload `/status`.
+        """
+        age = None
+        if self.last_saved_timestamp:
+            age = round(max(0.0, (self.get_synced_now_ms() - self.last_saved_timestamp) / 1000), 1)
+        return {
+            "warmup_done": self._warmup_done,
+            "last_saved_age_sec": age,
+            "candles_saved_total": self._candles_saved_total,
+            "candles_dropped_total": self._candles_dropped_total,
+            "gaps_detected_total": self._gaps_detected_total,
+            "gap_candles_recovered_total": self._gap_candles_recovered_total,
+            "gap_filling_call": self._gap_filling_call,
+            "uptime_sec": round(time.monotonic() - self._started_at, 0),
+        }
+
+    async def _redis_call(self, coro_fn: Callable[[], Awaitable]):
         """Wrapper per operazioni Redis con failure threshold (ADR-0012).
 
         Su errore Redis: incrementa il contatore, propaga l'eccezione al chiamante.
-        Se le failure consecutive superano la soglia, solleva RuntimeError
+        Se le failure consecutive superano la soglia, solleva RedisUnavailableError
         (fatale: il bootstrap chiude e Docker riavvia).
 
         Su successo: azzera il contatore.
@@ -320,6 +385,10 @@ class BaseIngestionWorker(ABC):
         if inserted:
             logger.debug("Candela salvata nello stream Redis: %s", ts_str)
             self.last_saved_timestamp = candle.timestamp
+            self._candles_saved_total += 1
+        else:
+            logger.debug("Candela scartata come duplicato: %s", ts_str)
+            self._candles_dropped_total += 1
         return inserted
 
     async def process_live_candle(self, candle: Candle):
@@ -356,6 +425,7 @@ class BaseIngestionWorker(ABC):
         # Se la distanza tra l'ultima candela e questa supera un timeframe, c'è un buco.
         if self.last_saved_timestamp > 0 and (candle.timestamp - self.last_saved_timestamp) > self.tf_ms:
             logger.warning("Gap temporale rilevato! Da %s a %s. Avvio mini-warmup...", self.last_saved_timestamp, candle.timestamp)
+            self._gaps_detected_total += 1
             # Sospendiamo un attimo il live processing e andiamo a scaricare i dati mancanti
             await self._fill_gap(from_ts=self.last_saved_timestamp, to_ts=candle.timestamp)
 
@@ -453,6 +523,8 @@ class BaseIngestionWorker(ABC):
             # Raggiunto il limite superiore: la candela live prende il sopravvento
             if to_ts is not None and last_ts is not None and last_ts >= to_ts:
                 logger.debug("Gap filling: raggiunto to_ts=%s", to_ts)
+                self._gap_candles_recovered_total += total_added
+                self._gap_filling_call += 1
                 break
 
             # Pagina più corta del limite = ultima pagina disponibile
@@ -520,8 +592,8 @@ class BaseIngestionWorker(ABC):
         """
         logger.info("Worker avvio: %s %s %s (warmup=%d)", self.symbol, self.timeframe, self.market_type, self.warmup_candles)
         try:
-            complteted = await self._warmup_storico()
-            if complteted:
+            self._warmup_done = await self._warmup_storico()
+            if self._warmup_done:
                 logger.info("Warm-up completato, avvio live")
             else:
                 logger.warning("Warm-up degradato, avvio live senza storico")

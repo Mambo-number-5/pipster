@@ -7,7 +7,7 @@ sono in tests/integration/core/test_baseingestion_engine.py.
 import asyncio
 import logging
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import redis.asyncio as redis
 import redis.asyncio as redis
@@ -197,6 +197,82 @@ class TestOrchestrateLive(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(BackpressureTimeout):
             await worker._on_ws_message("overflow")
+
+class _FakeQueue:
+    """Fake BoundedMessageQueue per test deterministici di is_healthy.
+
+    Espone solo qsize() e maxsize (property), come BoundedMessageQueue.
+    Evita le sottigliezze di MagicMock (`.qsize()` vs `.qsize`).
+    """
+
+    def __init__(self, size: int, max_size: int) -> None:
+        self._size = size
+        self._max_size = max_size
+
+    @property
+    def qsize(self) -> int:
+        return self._size
+
+    @property
+    def maxsize(self) -> int:
+        return self._max_size
+
+
+class TestIsHealthy(unittest.TestCase):
+    """Test di BaseIngestionWorker.is_healthy() (A8).
+
+    Check agnostico basato sulla coda bounded: healthy < 90%, degraded >= 90%.
+    """
+
+    def _make_worker(self, qsize: int, maxsize: int) -> DummyWorker:
+        """Worker con coda fake per controllare qsize/maxsize in modo deterministico."""
+        worker = DummyWorker(redis_client=AsyncMock())
+        worker._msg_queue = _FakeQueue(qsize, maxsize)  # type: ignore[assignment]
+        return worker
+
+    def test_healthy_queue_empty(self) -> None:
+        worker = self._make_worker(qsize=0, maxsize=2000)
+        status = worker.is_healthy()
+        self.assertEqual(status.state, "healthy")
+        self.assertEqual(status.details["queue_size"], 0)
+        self.assertEqual(status.details["queue_maxsize"], 2000)
+        self.assertEqual(status.details["queue_ratio"], 0.0)
+
+    def test_healthy_queue_below_90_percent(self) -> None:
+        worker = self._make_worker(qsize=1700, maxsize=2000)  # 85%
+        self.assertEqual(worker.is_healthy().state, "healthy")
+
+    def test_degraded_queue_at_90_percent(self) -> None:
+        worker = self._make_worker(qsize=1800, maxsize=2000)  # 90.0% exact
+        self.assertEqual(worker.is_healthy().state, "degraded")
+
+    def test_degraded_queue_above_90_percent(self) -> None:
+        worker = self._make_worker(qsize=1900, maxsize=2000)  # 95%
+        self.assertEqual(worker.is_healthy().state, "degraded")
+
+    def test_healthy_boundary_89_percent(self) -> None:
+        worker = self._make_worker(qsize=1780, maxsize=2000)  # 89%
+        self.assertEqual(worker.is_healthy().state, "healthy")
+
+    def test_base_health_details_empty(self) -> None:
+        """_health_details in base ritorna dict vuoto (default)."""
+        worker = DummyWorker(redis_client=AsyncMock())
+        self.assertEqual(worker._health_details(), {})
+
+    def test_health_details_merged_into_payload(self) -> None:
+        """_health_details della sottoclasse è mergiato in details di is_healthy."""
+        worker = self._make_worker(qsize=0, maxsize=2000)
+        worker._health_details = lambda: {"custom": "value"}  # type: ignore[assignment]
+        status = worker.is_healthy()
+        self.assertEqual(status.details["custom"], "value")
+        self.assertEqual(status.details["queue_size"], 0)
+
+    def test_maxsize_zero_does_not_divide_by_zero(self) -> None:
+        """Edge case: maxsize=0 → ratio=0, healthy (no ZeroDivisionError)."""
+        worker = self._make_worker(qsize=0, maxsize=0)
+        status = worker.is_healthy()
+        self.assertEqual(status.state, "healthy")
+        self.assertEqual(status.details["queue_ratio"], 0.0)
 
 if __name__ == "__main__":
     from core.logging_setup import configure as _configure

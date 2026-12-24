@@ -46,6 +46,9 @@ class CoreSettings(BaseSettings):
     warmup_candles: int = Field(default=1000, ge=0, le=1000)
     log_level: LogLevel = "INFO"
     log_json: bool = False
+    health_port: int = Field(default=8080, ge=1, le=65535)
+    cb_failure_threshold: int = Field(default=3, ge=1)
+    cb_open_sec: float = Field(default=30.0, gt=0)
 
 
 class RedisSettings(BaseSettings):

@@ -138,3 +138,18 @@ class BackpressureTimeout(FatalWorkerError):
     la dipendenza a valle (Redis oggi, altro domani). Il worker concreto
     può wrapparla in un'eccezione più specifica.
     """
+
+class CircuitOpenError(Exception):
+    """Circuit breaker aperto: nessuna richiesta HTTP è stata effettuata.
+
+    Il chiamante (warm-up, gap-fill, sync_time) può trattarla come
+    `NonRetriableHttpError`: "non ritentare adesso". Non è `FatalWorkerError`:
+    il worker deve degradare e riprovare dopo il cooldown.
+
+    Attributes:
+        retry_after_sec: secondi mancanti alla riapertura (informativo).
+    """
+
+    def __init__(self, message: str, *, retry_after_sec: float = 0.0) -> None:
+        super().__init__(message)
+        self.retry_after_sec = retry_after_sec

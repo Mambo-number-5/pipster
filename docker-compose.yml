@@ -44,6 +44,13 @@ services:
       - PYTHONUNBUFFERED=1
       - PYTHONPATH=/app
       - HOME=/home/pipster
+    healthcheck:
+      test: ["CMD", "python", "-c",
+       "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 1m30s
+      timeout: 30s
+      retries: 5
+      start_period: 30s
     command: python -m exchanges.bitget.main
     restart: unless-stopped
   bot:

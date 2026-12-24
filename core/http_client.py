@@ -1,12 +1,13 @@
+import time
 import asyncio
 import logging
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
-from urllib import response
 
 import aiohttp
 
 from core.utils import retry_async
-from core.exceptions import RetryableWithDelay, NonRetriableHttpError, RateLimitError, ServerError
+from core.exceptions import (RetryableWithDelay, NonRetriableHttpError,
+                             RateLimitError, ServerError, CircuitOpenError,)
 
 logger = logging.getLogger(__name__)
 
@@ -37,15 +38,103 @@ def _compute_delay(exc: BaseException, attempt: int) -> float | None:
 class AsyncHttpClient:
     """Client HTTP asincrono basato su aiohttp con gestione thread-safe della sessione e retry automatici."""
 
-    def __init__(self, default_timeout: Optional[aiohttp.ClientTimeout] = None) -> None:
+    def __init__(self,
+                 default_timeout: Optional[aiohttp.ClientTimeout] = None,
+                 *,
+                 cb_failure_threshold: int = 3,
+                 cb_open_sec: float = 30.0,
+                 cb_enabled: bool = True,) -> None:
         """Inizializza il client HTTP.
 
         Args:
             default_timeout: Timeout predefinito per le chiamate HTTP (default: 10s).
+            cb_failure_threshold: Numero di fallimenti consecutivi per aprire il circuit breaker.
+            cb_open_sec: Durata in secondi per cui il circuit breaker rimane aperto.
+            cb_enabled: Se True, abilita il circuit breaker.
         """
         self._session: Optional[aiohttp.ClientSession] = None
         self._lock = asyncio.Lock()
         self._default_timeout = default_timeout or aiohttp.ClientTimeout(total=10)
+        # Circuit breaker
+        self._cb_enabled: bool = cb_enabled
+        self._cb_failures: int = 0
+        self._cb_open_until: float = 0.0
+        self._cb_probing: bool = False
+        self._cb_threshold: int = cb_failure_threshold
+        self._cb_open_sec: float = cb_open_sec
+
+    def _cb_check(self) -> bool:
+        """Verifica lo stato del CB.
+
+        Returns:
+            bool: True se questa chiamata è la sonda half-open (deve resettare
+                `_cb_probing` in finally). False se CLOSED o cb_enabled=False.
+
+        Raises:
+            CircuitOpenError: CB aperto in cooldown o sonda già in volo.
+        """
+        if not self._cb_enabled:
+            return False
+        now = time.monotonic()
+        if self._cb_open_until > now:
+            raise CircuitOpenError(
+                f"HTTP CB open for {self._cb_open_until - now:.1f}s",
+                retry_after_sec=self._cb_open_until - now,
+            )
+        elif self._cb_open_until > 0:
+            if self._cb_probing:
+                raise CircuitOpenError("HTTP CB half-open: probe in flight")
+            self._cb_probing = True
+            return True
+        return False
+
+    def _cb_record_failure(self, was_half_open: bool, exc: BaseException) -> None:
+        """Registra un failure CB (5xx o network). Apre se soglia raggiunta."""
+        if not self._cb_enabled:
+            return
+        now = time.monotonic()
+        if was_half_open:
+            self._cb_open_until = now + self._cb_open_sec
+            logger.warning("HTTP CB probe failed, reopen for %.1fs: %s",
+                           self._cb_open_sec, exc)
+            return
+        self._cb_failures += 1
+        if self._cb_failures >= self._cb_threshold:
+            self._cb_open_until = now + self._cb_open_sec
+            self._cb_failures = 0
+            logger.warning("HTTP CB opened for %.1fs after %d failures: %s",
+                           self._cb_open_sec, self._cb_threshold, exc)
+
+    def _cb_record_success(self, was_half_open: bool) -> None:
+        """Registra successo o 4xx (server reachable): resetta CB."""
+        if not self._cb_enabled:
+            return
+        if was_half_open:
+            logger.info("HTTP CB probe succeeded, circuit closed")
+        self._cb_failures = 0
+        self._cb_open_until = 0.0
+
+    @property
+    def cb_state(self) -> dict[str, Any]:
+        """Snapshot del circuit breaker per /status.
+
+        Returns:
+            {"state": "closed"|"open"|"half_open",
+             "failures": int,
+             "open_remaining_sec": float}
+        """
+        now = time.monotonic()
+        if self._cb_open_until > now:
+            state = "open"
+        elif self._cb_open_until > 0:
+            state = "half_open"
+        else:
+            state = "closed"
+        return {
+            "state": state,
+            "failures": self._cb_failures,
+            "open_remaining_sec": round(max(0.0, self._cb_open_until - now), 1),
+        }
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Garantisce la creazione di una singola ClientSession legata all'event loop corrente.
@@ -168,13 +257,49 @@ class AsyncHttpClient:
                 except (aiohttp.ContentTypeError, ValueError):
                     return await response.text()
 
-        return await retry_async(
-            _do_request,
-            max_retries=max_retries,
-            base_delay=base_delay,
-            exceptions=retry_exceptions,
-            compute_delay=_compute_delay,
-        )
+        was_half_open = self._cb_check()
+        try:
+            result = await retry_async(
+                _do_request,
+                max_retries=max_retries,
+                base_delay=base_delay,
+                exceptions=retry_exceptions,
+                compute_delay=_compute_delay,
+            )
+        except NonRetriableHttpError as e:
+            # 4xx (e 418 ban): server ha risposto → reachable.
+            self._cb_record_success(was_half_open)
+            raise
+        except RateLimitError as e:
+            # 429 → server reachable → reset. 503 → server down → failure.
+            if e.status >= 500:
+                self._cb_record_failure(was_half_open, e)
+            else:
+                self._cb_record_success(was_half_open)
+            raise
+        except ServerError as e:
+            # 5xx: server down → failure
+            self._cb_record_failure(was_half_open, e)
+            raise
+        except RetryableWithDelay:
+            # Business transient error (es. BitgetRetryableError): server reachable → success
+            # (normalmente sollevata fuori da _request_with_retry; qui per robustezza futura)
+            self._cb_record_success(was_half_open)
+            raise
+        except (asyncio.TimeoutError, OSError, ConnectionError,
+                aiohttp.ClientError) as e:
+            # Network error o timeout: failure
+            self._cb_record_failure(was_half_open, e)
+            raise
+        except Exception:
+            # Bug o eccezione inattesa: CB invariato, propaga
+            raise
+        else:
+            self._cb_record_success(was_half_open)
+            return result
+        finally:
+            if was_half_open:
+                self._cb_probing = False
 
     async def get(
         self,

@@ -132,6 +132,64 @@ Comportamento:
 - `close()` chiude la sessione e rilascia le risorse.
 - Chiamare `close()` più volte è sicuro (no-op se già chiusa).
 
+### 2.7 Circuit breaker
+
+`AsyncHttpClient` implementa un circuit breaker half-open per proteggere il budget di rate limiting durante outage HTTP persistenti. Il CB è **agnostico**: si attiva su errori di trasporto (5xx, timeout, network), non su errori business.
+
+#### Stati
+
+| Stato         | Significato            | Azione                                                          |
+| ------------- | ---------------------- | --------------------------------------------------------------- |
+| **CLOSED**    | Normale                | Chiamata eseguita; failure incrementa contatore                 |
+| **OPEN**      | Server irraggiungibile | `CircuitOpenError` immediata (zero HTTP, zero rate limiter)     |
+| **HALF_OPEN** | Cooldown scaduto       | La prima chiamata è la sonda; successo → CLOSED, failure → OPEN |
+
+#### Trigger
+
+| Evento                                                | CB failure?     | Note                                                           |
+| ----------------------------------------------------- | --------------- | -------------------------------------------------------------- |
+| `ServerError` (5xx)                                   | ✅ Sì           | Server down                                                    |
+| `RateLimitError` con `status >= 500` (503)            | ✅ Sì           | 503 = Service Unavailable                                      |
+| `asyncio.TimeoutError`                                | ✅ Sì           | Server non risponde                                            |
+| `OSError` / `ConnectionError` / `aiohttp.ClientError` | ✅ Sì           | Network error                                                  |
+| `NonRetriableHttpError` (4xx/418)                     | ❌ No → success | Server ha risposto                                             |
+| `RateLimitError` 429                                  | ❌ No → success | Server reachable                                               |
+| Successo (2xx/204)                                    | ❌ No → success |                                                                |
+| `RetryableWithDelay` (business)                       | ❌ No → success | Sollevata fuori da `_request_with_retry`; l'except è difensivo |
+
+`RateLimitError` è usata sia per 429 (server reachable) sia per 503 (server down).
+Il CB distingue in base a `e.status`: `>= 500` → failure, `< 500` → success.
+
+#### Configurazione
+
+| Parametro              | Env                    | Default | Descrizione                         |
+| ---------------------- | ---------------------- | ------- | ----------------------------------- |
+| `cb_failure_threshold` | `CB_FAILURE_THRESHOLD` | 3       | Failure consecutive prima di aprire |
+| `cb_open_sec`          | `CB_OPEN_SEC`          | 30.0    | Durata OPEN in secondi              |
+
+`cb_enabled` è un constructor param (default `True`), non esposto da config: usato nei test per disabilitare il CB (verifiche di retry puro senza interferenza del CB).
+
+#### Comportamento con `retry_async`
+
+Il CB vive **fuori** dal retry loop: `_cb_check()` è chiamato all'inizio di
+`_request_with_retry`, prima di `retry_async`. Conseguenze:
+
+- **Per-chiamata**, non per-tentativo: ogni `_request_with_retry` che esaurisce il retry e solleva conta **1** CB failure (non N per gli N tentativi HTTP interni). Il CB apre dopo `cb_failure_threshold` chiamate fallite.
+- **Durante `retry_async`**: se il CB è OPEN, `_cb_check()` solleva `CircuitOpenError` prima di qualunque tentativo. Zero HTTP, zero rate limiter consumato.
+- **`CircuitOpenError` non è ritentata**: non è in `_DEFAULT_RETRY_EXCEPTIONS` e `_cb_check` è fuori dal `try` che chiama `retry_async`.
+
+#### `CircuitOpenError`
+
+Sollevata quando il CB è OPEN o in HALF_OPEN con sonda già in volo. Eredita da `Exception` (non `FatalWorkerError`): warm-up e gap-fill la catturano nei loro `except Exception` esistenti e degradano. Il worker **non crasha** su un outage HTTP; degrada e riprova dopo il cooldown.
+
+`retry_after_sec: float` esposto per diagnostica.
+
+#### Probe-on-call
+
+Dopo `cb_open_sec`, la **prima** chiamata è la sonda. Il flag `_cb_probing` impedisce sonde concorrenti: durante la probe, altre chiamate ricevono `CircuitOpenError`.
+
+Non c'è un `ping()` separato (a differenza del CB nel `ResilientRateLimiter`, dove `primary.ping()` è un comando Redis cheap ~1ms). Le chiamate REST sono ~50ms e non bloccano decine di coroutine; la chiamata stessa è la sonda.
+
 ## 3. AsyncWsClient
 
 ### 3.1 Responsabilità
@@ -257,8 +315,9 @@ await client.send('{"op":"subscribe","args":[...]}')
 - Test: `tests/unit/test_http_client.py`
 - Librerie: [aiohttp](https://docs.aiohttp.org/), [websockets](https://websockets.readthedocs.io/)
 - Client specifici (in sviluppo): `exchanges/bitget/bitget_api.py`, `exchanges/bitget/bitget_ws.py`
-- ADR correlati: ADR-0003 (composizione vs ereditarietà)
+- ADR correlati: ADR-0003 (composizione vs ereditarietà)- ADR-0016 (circuit-breaker-rest)
 - Eccezioni HTTP: `core.exceptions` (`HttpStatusError`, `NonRetriableHttpError`, `ServerError`, `RateLimitError`)
+- `CircuitOpenError` in `core/exceptions.py`
 - Retry: `core/utils.py` (`retry_async`, `compute_delay`)
 
 ### 5.1 retry_async
@@ -284,6 +343,4 @@ Semantica di `max_retries`: numero di **retry** dopo il tentativo iniziale, non 
 ### Sul test file
 
 Ho dato un'occhiata: le due classi sono coperte in modo sensato, il `MockWebSocket` è ben fatto (aggira il problema reale degli `AsyncMock` con gli async iterator), e i test coprono happy path e reconnessione.
-
-Se la guida va bene, il prossimo passo è A2: mandami lo stato attuale di `BitgetWsClient` (se esiste un file `bitget_ws.py`, o se è ancora dentro `bitget_api.py`), e partiamo con la scrittura.
 ```
